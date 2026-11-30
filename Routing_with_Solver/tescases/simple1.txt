@@ -1,0 +1,7 @@
+max_layer 2
+boundary 0 0 2 2
+min_pitch_size 1
+via_cost 1
+nets 2
+net0 0 0 0 2 2 0
+net1 1 0 0 0 2 0

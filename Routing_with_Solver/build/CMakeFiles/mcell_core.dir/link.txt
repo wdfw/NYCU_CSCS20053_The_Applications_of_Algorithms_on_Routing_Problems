@@ -1,0 +1,2 @@
+/usr/bin/ar qc lib/libmcell_core.a CMakeFiles/mcell_core.dir/src/router.cpp.o
+/usr/bin/ranlib lib/libmcell_core.a

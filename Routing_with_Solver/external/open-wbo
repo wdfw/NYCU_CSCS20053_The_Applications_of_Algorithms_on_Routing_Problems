@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -e
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+GMP_COMPAT_DIR="/tmp/mcell-gmp-compat"
+SYSTEM_GMP="/lib/x86_64-linux-gnu/libgmp.so.10"
+
+if [[ ! -e "${GMP_COMPAT_DIR}/libgmp.so.3" && -e "${SYSTEM_GMP}" ]]; then
+    mkdir -p "${GMP_COMPAT_DIR}"
+    ln -s "${SYSTEM_GMP}" "${GMP_COMPAT_DIR}/libgmp.so.3"
+fi
+
+export LD_LIBRARY_PATH="${GMP_COMPAT_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "${SCRIPT_DIR}/open-wbo.bin" "$@"
