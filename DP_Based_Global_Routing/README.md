@@ -10,6 +10,8 @@ The project specification is available as a [PDF](spec.pdf) and on [HackMD](http
 
 The project runs on Linux and requires GNU Make, CMake, a C++20-compatible `g++` with OpenMP support, Tcl for generating the FLUTE lookup tables, Python 3, and the Python packages `numpy` and `matplotlib`. The optional GUI and benchmark generator use `PyQt5`.
 
+The saved `.out` results are stored with Git LFS. Git LFS is required to download these results; run `git lfs pull` after cloning to retrieve them.
+
 ## Project Structure
 
 ```text
@@ -73,14 +75,6 @@ Use `make show_<name>` to save the congestion diagram to `images/<name>.png` and
 
 ```bash
 make show_adaptec1
-```
-
-For a small example, run the same workflow with `generated_sample`:
-
-```bash
-make test_generated_sample
-make verify_generated_sample
-make show_generated_sample
 ```
 
 ## Clean

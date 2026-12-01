@@ -32,8 +32,8 @@ def main():
     args = parser.parse_args()
     command, workdir, env = prepare_run(args.input, args.output)
     log_path = args.output.resolve().with_suffix(".log")
-    with log_path.open("w") as log:
-        process = subprocess.Popen(command, cwd=workdir, env=env,
+    with log_path.open("w", buffering=1) as log:
+        process = subprocess.Popen(["stdbuf", "-oL", "-eL", *command], cwd=workdir, env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True)
         for line in process.stdout:

@@ -1,153 +1,150 @@
-#ifndef ROUTER_HPP
-#define ROUTER_HPP 1
-
-#include <array>
-#include <cstddef>
-#include <fstream>
-#include <map>
-#include <string>
-#include <vector>
+#pragma once 
 #include <iostream>
+#include <fstream>
+#include <algorithm>
+#include <utility>
+#include <string>
+#include <cassert>
+#include <vector>
+#include <set>
+#include <map>
+#include <queue>
+#include <string>
 #include <cmath>
+#include <limits>
+#include <sstream>
+#include <chrono>
+#include <iomanip>
 
-class RouterParameters {
-public:
-    std::string specFileName;
-    std::vector<int> xaxis;
-    std::vector<int> yaxis;
-    std::vector<char> xAxisHasPin;
-    std::vector<char> yAxisHasPin;
-    std::string simplificationMode = "none";
-    int pinWindowK = 1;
-    std::map<std::size_t, std::vector<int>> allowedLayersByNet;
+#include "configuration.hpp"
 
-    static std::vector<int> build_axis(int minCoor,
-                                       int maxCoor,
-                                       int pitch,
-                                       const std::vector<int>& requiredCoors);
-    static std::vector<int> build_axis2(int minCoor,
-                                        int maxCoor,
-                                        int pitch,
-                                        const std::vector<int>& requiredCoors);
-    static std::vector<int> build_axis(const std::vector<int>& axis,
-                                       const std::vector<int>& requiredCoors);
-    void assignLayerRestrict(const std::vector<std::size_t>& netIds,
-                             const std::vector<std::vector<int>>& allowedLayers);
-    void initialize(const std::string& fileName,
-                    const std::array<int, 4>& boundary,
-                    int minPitchSize,
-                    const std::vector<int>& requiredXCoors,
-                    const std::vector<int>& requiredYCoors);
+struct Pin ;
+struct Boundary ;
+struct Net ;
+struct Variable ;
+struct Clause ;
+class Router ;
+
+enum Direction {
+    LEFT,      // -X
+    RIGHT,     // +X
+    DOWN,      // -Y
+    UP,        // +Y
+    BACKWARD,  // -Z
+    FORWARD    // +Z
+} ;
+
+std::ostream& operator<<(std::ostream& os, const Net& net) ;
+std::ostream& operator<<(std::ostream& os, const Pin& pin) ;
+std::ostream& operator<<(std::ostream& os, const Direction& dir) ;
+std::ostream& operator<<(std::ostream& os, const Variable& var) ; 
+std::ostream& operator<<(std::ostream& os, const Clause& clause) ;
+
+struct Pin {
+    int x = 0 ;
+    int y = 0 ;
+    int z = 0 ;
+    Pin to(const Direction& dir) const ;
+    Pin from(const Direction& dir) const ;
+};
+
+struct Net : public std::vector<Pin> {
+    std::string name ;
+    int id ; // id for index 
+    Pin source ;
+    Pin target ;
+    bool isPinNode(int x, int y, int z) const ;
+};
+
+struct Boundary {
+    Pin minCorner ; 
+    Pin maxCorner ; 
+    bool in(const Pin& pin) const ; 
+};
+
+struct Variable {
+    std::string name ;
+    bool negate = false ;
+    bool operator<(const Variable& other) const ;
+};
+
+struct Clause {
+    int cost ; 
+    std::vector<Variable> summationTerms ; 
+} ;
+
+struct NetVariables{
+    int nid ; 
+    std::vector<bool> binStr ; 
+    std::vector<std::vector<std::vector<Variable>>> varHorizontal ; // A_h_X_Y_Z_N, (X, Y, Z) is coordinate on grid
+    std::vector<std::vector<std::vector<Variable>>> varVertical ; // A_v_X_Y_Z_N, (X, Y, Z) is coordinate on grid
+    std::vector<std::vector<std::vector<Variable>>> varVia ; // A_via_X_Y_Z_N, (X, Y, Z) is coordinate on grid
+    std::vector<Variable> incidentEdges(int x, int y, int z, int numOfCols, int numOfRows, int numOfLayers) const ;
 };
 
 class Router {
 private:
-    enum {
-        EMPTY_NET = -1
-    };
+    std::vector<std::vector<std::vector<int>>> _grids ; 
 
-    struct Pin {
-        int x = 0;
-        int y = 0;
-        int layer = 0;
-    };
+    std::vector<NetVariables> _netVariables ; 
+    std::vector<std::vector<std::vector<std::vector<Variable>>>> _binVariable ; 
+    std::map<Variable, int> _var2ID ; 
+    std::map<int, Variable> _ID2Var ; 
+    std::map<std::string, bool> _fixedVariableValues ;
+    std::vector<std::vector<std::pair<Pin, Pin>>> _activeEdges ;
 
-    struct Net {
-        std::string name;
-        Pin source;
-        Pin target;
-    };
+    std::vector<Net> _nets ; 
 
-    struct EdgeOccupancy {
-        int xEdgeNet = EMPTY_NET;
-        int yEdgeNet = EMPTY_NET;
-        int viaEdgeNet = EMPTY_NET;
-    };
+    Boundary _boundary ;
+    std::vector<int> _xCoordinates, _yCoordinates ;
 
-    struct GraphNode {
-        std::size_t xIndex = 0;
-        std::size_t yIndex = 0;
-        std::size_t layerIndex = 0;
-    };
+    int _callStatus = 0 ; // first call with pinOnly, others call with middle
+    int _numOfNets ; 
+    int _numOfCols ; 
+    int _numOfRows ; 
+    int _numOfLayers ; 
+    int _minPitchSize ; 
+    int _viaCost ; 
+    int _hardWeight ; 
+    int _codeLength ; 
+    Configuration _config ; 
+    std::chrono::steady_clock::time_point _startTime ;
+    
+    void _createCoordinates() ;
 
-    struct GraphEdge {
-        std::size_t fromNode = 0;
-        std::size_t toNode = 0;
-        int cost = 0;
-    };
+    void _createSoftClauses(std::vector<Clause>& clauses) ;
+        void _wireLengthCostClauses(std::vector<Clause>& clauses) ;
+        void _viaCostClauses(std::vector<Clause>& clauses) ;
+        void _bendCostClauses(std::vector<Clause>& clauses) ;
+        void _bboxPenaltyClauses(std::vector<Clause>& clauses) ;
 
-    typedef std::vector<std::vector<std::vector<int>>> PointOccupancyGrid;
-    typedef std::vector<std::vector<std::vector<char>>> EdgeAvailabilityGrid;
-    typedef std::vector<std::vector<std::vector<EdgeOccupancy>>> EdgeOccupancyGrid;
-    typedef std::vector<std::vector<std::size_t>> AdjacencyList;
-    typedef std::vector<std::vector<std::vector<std::vector<int>>>> GridVarIdTable;
+    void _createHardClauses(std::vector<Clause>& clauses) ;
+        void _occupyConstraint(const Configuration& config, std::vector<Clause>& clauses) ; 
+        void _connectivityConstraint(const Configuration& config, std::vector<Clause>& clauses) ; 
+        void _pinNodeContraint(std::vector<Clause>& clauses) ; 
+        void _nonPinViaConstraint(std::vector<Clause>& clauses) ;
+        void _netBoundingBoxConstraint(std::vector<Clause>& clauses, int expandRadiusX, int expandRadiusY) ;
+        void _sparseGridConstraint(std::vector<Clause>& clauses, int trackStrideX, int trackStrideY) ;
+        void _viaCountConstraint(std::vector<Clause>& clauses) ;
+        void _detourConstraint(std::vector<Clause>& clauses) ;
+    
+    void _reduceRedundantClauses(const std::vector<Clause>& clauses, std::vector<Clause>& result) ; 
+    void _createVariableIDs(const std::vector<Clause>& clauses) ;
+    bool _decodeEdgeVariable(const Variable& var, std::string& edgeType, int& col, int& row, int& layer, int& netId) const ;
+    void _markGridPoint(int col, int row, int layer, int netId) ;
+    Pin _gridIndexOf(const Pin& pin) const ;
+    void _buildNetPathByBFS(int netId, std::vector<Pin>& path) const ;
+    int _calculateRoutingCost() const ;
+    void _writeEdgeFile(const std::string& filename) const ;
+    void _writeVariableIDFile(const std::string& filename) const ;
 
-    int _maxLayer = 0;
-    int _minPitchSize = 0;
-    int _viaCost = 0;
-    int _codeLength = 0 ;
-    std::array<int, 4> _boundary = {{0, 0, 0, 0}};
-    RouterParameters _parameters;
-
-    std::vector<int> _xCoors;
-    std::vector<int> _yCoors;
-    std::map<int, std::size_t> _xIndexByCoor;
-    std::map<int, std::size_t> _yIndexByCoor;
-
-    std::vector<Net> _nets;
-    PointOccupancyGrid _pointOccupiedNet;
-    PointOccupancyGrid _binEncodedNet;
-    EdgeOccupancyGrid _edgeOccupiedNet;
-    EdgeAvailabilityGrid _horEdgeAvailable;
-    EdgeAvailabilityGrid _verEdgeAvailable;
-    EdgeAvailabilityGrid _viaEdgeAvailable;
-    std::vector<GraphNode> _graphNodes;
-    std::vector<GraphEdge> _graphEdges;
-    AdjacencyList _adjacentEdgeIds;
-    std::vector<std::vector<Pin>> _routingPaths;
-
-    GridVarIdTable _binStrIds;
-    GridVarIdTable _horIds;
-    GridVarIdTable _verIds;
-    GridVarIdTable _viaIds;
-
-    int _maxSatVarCount = 0;
-
-    static std::vector<int> build_grid_coordinates(int minCoor,
-                                                   int maxCoor,
-                                                   int pitch,
-                                                   const std::vector<int>& requiredCoors);
-    static std::map<int, std::size_t> build_coordinate_index(const std::vector<int>& coors);
-    void allocate_occupancy_grids();
-    void clear_occupancy_grids();
-    std::size_t get_node_id(std::size_t layerIndex, std::size_t xIndex, std::size_t yIndex) const;
-    std::size_t get_pin_node_id(const Pin& pin) const;
-    bool find_graph_edge_id(std::size_t fromNode, std::size_t toNode, std::size_t& edgeId) const;
-    void add_graph_edge(std::size_t fromNode, std::size_t toNode, int cost);
-    void mark_pin_occupancy(std::size_t netId, const Pin& pin);
-    Pin get_node_pin(std::size_t nodeId) const;
-    bool mark_node_occupancy(std::size_t netId, std::size_t nodeId);
-    bool mark_edge_occupancy(std::size_t netId, std::size_t edgeId);
-    bool build_path_from_selected_edges(std::size_t netId,
-                                        const std::vector<char>& selectedEdges,
-                                        std::vector<Pin>& path) const;
-    bool selected_edges_satisfy_accept_condition(std::size_t netId,
-                                                 const std::vector<char>& selectedEdges,
-                                                 const std::vector<char>& selectedNodes,
-                                                 std::vector<Pin>& path) const;
-    std::vector<Pin> build_preview_path(const Net& net) const;
-    int get_bit(unsigned int th, int net) const ;
+    int _getHardWeight() ;
 public:
-    Router() = default;
+    Router() ;
     void readCircuitSpec(std::ifstream& inputFile);
-    void readCircuitSpec(std::ifstream& inputFile, const std::string& specFileName);
-    void assignLayerRestrict(const std::vector<std::size_t>& netIds,
-                             const std::vector<std::vector<int>>& allowedLayers);
     void generateGraph();
     std::string getSysCommand(int);
-    void generateClauses(std::ofstream& outputFile);
+    void generateClauses(std::ofstream& outputFile) ; 
     bool readSolverResult(std::ifstream& inputFile, int);
-    bool validateAndReportRouting() const;
     void printRoutingResult(std::ofstream& outputFile);
 };
-#endif

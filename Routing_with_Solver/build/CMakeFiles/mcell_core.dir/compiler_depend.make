@@ -3,7 +3,7 @@
 
 CMakeFiles/mcell_core.dir/src/router.cpp.o: /home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src/router.cpp \
   /usr/include/stdc-predef.h \
-  /home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/include/router.hpp \
+  /home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src/router.hpp \
   /usr/include/c++/11/array \
   /usr/include/c++/11/utility \
   /usr/include/x86_64-linux-gnu/c++/11/bits/c++config.h \
@@ -403,6 +403,8 @@ CMakeFiles/mcell_core.dir/src/router.cpp.o: /home/wdfw/EDA_Course_Project/NYCU_C
 
 /usr/include/x86_64-linux-gnu/bits/types.h:
 
+/home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src/router.hpp:
+
 /usr/include/c++/11/stdexcept:
 
 /usr/include/c++/11/bits/std_abs.h:
@@ -504,8 +506,6 @@ CMakeFiles/mcell_core.dir/src/router.cpp.o: /home/wdfw/EDA_Course_Project/NYCU_C
 /usr/include/c++/11/bits/exception.h:
 
 /usr/include/c++/11/ios:
-
-/home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/include/router.hpp:
 
 /usr/include/c++/11/bits/stl_iterator_base_types.h:
 

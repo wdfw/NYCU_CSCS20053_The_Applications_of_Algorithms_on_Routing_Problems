@@ -6,5 +6,5 @@ CXX_DEFINES =
 
 CXX_INCLUDES = -I/home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src
 
-CXX_FLAGS = -O3 -std=c++14
+CXX_FLAGS = -O3 -std=c++17
 

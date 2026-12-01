@@ -1,6 +1,6 @@
 # Routing with Solver
 
-This project implements a grid-based detailed router for two-pin nets in C++14. It generates a weighted MaxSAT formulation, runs Open-WBO, and converts the solver output into routing paths across multiple layers. Python tools run test cases and visualize the paths.
+This project implements a grid-based detailed router for two-pin nets in C++17. It generates a weighted MaxSAT formulation, runs Open-WBO, and converts the solver output into routing paths across multiple layers. Python tools run test cases and visualize the paths.
 
 The routing formulation follows the detailed-routing method in [MCell: Multi-Row Cell Layout Synthesis with Resource Constrained MAX-SAT Based Detailed Routing](https://ieeexplore.ieee.org/document/9256556), particularly Sections 3.2.1, 3.2.2.1, and 3.2.2.2. A local copy of the paper is available in [docs/MCell.pdf](docs/MCell.pdf).
 
@@ -8,7 +8,7 @@ The project specification is available as a [PDF](spec.pdf) and on [HackMD](http
 
 ## Requirements
 
-The project runs on Linux and requires GNU Make, CMake, a C++14-compatible `g++`, GNU coreutils, Python 3, and the Python packages `numpy` and `matplotlib`. The bundled Open-WBO executable requires an x86-64 system, GMP with its C++ bindings, and zlib.
+The project runs on Linux and requires GNU Make, CMake, a C++17-compatible `g++`, GNU coreutils, Python 3, and the Python packages `numpy` and `matplotlib`. The bundled Open-WBO executable requires an x86-64 system, GMP with its C++ bindings, and zlib.
 
 ## Project Structure
 
@@ -50,19 +50,12 @@ Use `test_<name>` to compile and run a case:
 make test_case1
 ```
 
-The run prints routing statistics and saves a copy of the console output to `results/<name>.log`. Solver files, including `clause.sat`, `clause.opb`, `clause.map`, `clause.grid`, and `sat_result.txt`, are stored in `results/<name>/`. The current solver command uses Open-WBO algorithm 1 with a 10-second solver limit.
+The run prints routing statistics and saves a copy of the console output to `results/<name>.log`. Solver files, including `clause.sat`, `sat_result.txt`, `clause.edge`, and `clause.var`, are stored in `results/<name>/`. The router uses Open-WBO algorithm 1 and retries with different grid constraints when a formulation is unsatisfiable. Its default time budget is 580 seconds, configured in `src/configuration.hpp`; the remaining budget is passed to Open-WBO as its CPU time limit.
 
 Use `make show_<name>` to save the routing diagram to `images/<name>.png` and display it. For example, the following command produces `images/case1.png`:
 
 ```bash
 make show_case1
-```
-
-For a small example, run the same workflow with `simple1`:
-
-```bash
-make test_simple1
-make show_simple1
 ```
 
 The input and output formats are described in [spec.pdf](spec.pdf). Additional formulation notes are in [docs/formats.md](docs/formats.md), and solver options are listed in [docs/OpenWBO.md](docs/OpenWBO.md).

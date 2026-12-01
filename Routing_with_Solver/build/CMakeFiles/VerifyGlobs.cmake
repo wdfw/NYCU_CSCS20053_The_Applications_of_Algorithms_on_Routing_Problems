@@ -43,6 +43,7 @@ endif()
 # PROJECT_HEADERS at CMakeLists.txt:15 (file)
 file(GLOB_RECURSE NEW_GLOB LIST_DIRECTORIES false "/home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src/*.hpp")
 set(OLD_GLOB
+  "/home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src/configuration.hpp"
   "/home/wdfw/EDA_Course_Project/NYCU_CSCS20053_The_Applications_of_Algorithms_on_Routing_Problems/Routing_with_Solver/src/router.hpp"
   )
 if(NOT "${NEW_GLOB}" STREQUAL "${OLD_GLOB}")

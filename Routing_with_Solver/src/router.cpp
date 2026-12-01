@@ -1,1443 +1,900 @@
 #include "router.hpp"
-
-#include <algorithm>
-#include <cctype>
-#include <cstdlib>
-#include <functional>
-#include <limits>
-#include <queue>
-#include <random>
-#include <sstream>
-#include <stdexcept>
-#include <fstream>
-
-std::vector<int> RouterParameters::build_axis(int minCoor,
-                                              int maxCoor,
-                                              int pitch,
-                                              const std::vector<int>& requiredCoors) {
-    if (minCoor > maxCoor) {
-        throw std::runtime_error("Invalid boundary: minimum coordinate is larger than maximum coordinate");
-    }
-    if (pitch <= 0) {
-        throw std::runtime_error("Invalid min_pitch_size: pitch must be positive");
-    }
-
-    std::vector<int> axis;
-    for (int coor = minCoor; coor <= maxCoor; coor += pitch) {
-        axis.push_back(coor);
-        if (maxCoor - coor < pitch) {
-            break;
-        }
-    }
-    if (axis.empty() || axis.back() != maxCoor) {
-        axis.push_back(maxCoor);
-    }
-
-    for (std::size_t index = 0; index < requiredCoors.size(); ++index) {
-        if (requiredCoors[index] < minCoor || requiredCoors[index] > maxCoor) {
-            throw std::runtime_error("Required coordinate is outside boundary");
-        }
-        if (!std::binary_search(axis.begin(), axis.end(), requiredCoors[index])) {
-            throw std::runtime_error("Pin coordinate is not on the min_pitch_size grid axis");
-        }
-    }
-
-    return axis;
-}
-
-std::vector<int> RouterParameters::build_axis2(int minCoor,
-                                               int maxCoor,
-                                               int pitch,
-                                               const std::vector<int>& requiredCoors) {
-    if (minCoor > maxCoor) {
-        throw std::runtime_error("Invalid boundary: minimum coordinate is larger than maximum coordinate");
-    }
-    if (pitch <= 0) {
-        throw std::runtime_error("Invalid min_pitch_size: pitch must be positive");
-    }
-
-    std::vector<int> anchors;
-    anchors.reserve(requiredCoors.size() + 2U);
-    anchors.push_back(minCoor);
-    anchors.push_back(maxCoor);
-    for (std::size_t index = 0; index < requiredCoors.size(); ++index) {
-        const int coor = requiredCoors[index];
-        if (coor < minCoor || coor > maxCoor) {
-            throw std::runtime_error("Required coordinate is outside boundary");
-        }
-        anchors.push_back(coor);
-    }
-    std::sort(anchors.begin(), anchors.end());
-    anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
-
-    std::vector<int> axis;
-    axis.reserve(anchors.size());
-    axis.push_back(anchors.front());
-
-    for (std::size_t index = 0; index + 1U < anchors.size(); ++index) {
-        const long long left = anchors[index];
-        const long long right = anchors[index + 1U];
-        const long long gap = right - left;
-        const long long pitchStep = static_cast<long long>(pitch);
-        const long long minSafeDistance = pitchStep;
-
-        if (gap >= 2LL * minSafeDistance) {
-            const long long interpolationSpan = gap - 2LL * minSafeDistance;
-            const long long insertCount = interpolationSpan / pitchStep + 1LL;
-            const long long offset =
-                (interpolationSpan - (insertCount - 1LL) * pitchStep) / 2LL;
-            const long long firstInserted = left + minSafeDistance + offset;
-
-            for (long long insertIndex = 0; insertIndex < insertCount; ++insertIndex) {
-                const long long candidate = firstInserted + insertIndex * pitchStep;
-                if (candidate - left >= pitch && right - candidate >= pitch) {
-                    axis.push_back(static_cast<int>(candidate));
-                }
-            }
-        }
-
-        axis.push_back(static_cast<int>(right));
-    }
-
-    axis.erase(std::unique(axis.begin(), axis.end()), axis.end());
-    return axis;
-}
-
-std::vector<int> RouterParameters::build_axis(const std::vector<int>& inputAxis,
-                                              const std::vector<int>& requiredCoors) {
-    std::vector<int> axis = inputAxis;
-    std::sort(axis.begin(), axis.end());
-    axis.erase(std::unique(axis.begin(), axis.end()), axis.end());
-    if (axis.empty()) {
-        throw std::runtime_error("Custom axis cannot be empty");
-    }
-
-    for (std::size_t index = 0; index < requiredCoors.size(); ++index) {
-        if (!std::binary_search(axis.begin(), axis.end(), requiredCoors[index])) {
-            throw std::runtime_error("Pin coordinate is not on the custom grid axis");
-        }
-    }
-
-    return axis;
-}
-
-void RouterParameters::assignLayerRestrict(const std::vector<std::size_t>& netIds,
-                                           const std::vector<std::vector<int>>& allowedLayers) {
-    if (netIds.size() != allowedLayers.size()) {
-        throw std::runtime_error("Layer restriction assignment size mismatch");
-    }
-    for (std::size_t index = 0; index < netIds.size(); ++index) {
-        std::vector<int> layers = allowedLayers[index];
-        layers.erase(std::remove_if(layers.begin(),
-                                    layers.end(),
-                                    [](int layer) { return layer < 0; }),
-                     layers.end());
-        std::sort(layers.begin(), layers.end());
-        layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
-        this->allowedLayersByNet[netIds[index]] = layers;
-    }
-}
-
-void RouterParameters::initialize(const std::string& fileName,
-                                  const std::array<int, 4>& boundary,
-                                  int minPitchSize,
-                                  const std::vector<int>& requiredXCoors,
-                                  const std::vector<int>& requiredYCoors) {
-    this->specFileName = fileName;
-        std::cout << fileName << "\n"  ;
-
-    const char* simplifyMode = std::getenv("MCELL_SIMPLIFY_MODE");
-    this->simplificationMode =
-        simplifyMode != nullptr && simplifyMode[0] != '\0' ? simplifyMode : "none";
-    const char* pinWindowValue = std::getenv("MCELL_PIN_WINDOW_K");
-    if (pinWindowValue != nullptr && pinWindowValue[0] != '\0') {
-        const int parsedWindow = std::atoi(pinWindowValue);
-        this->pinWindowK = parsedWindow >= 0 ? parsedWindow : 1;
-    } else {
-        this->pinWindowK = 1;
-    }
-    this->allowedLayersByNet.clear();
-    const char* layerRestrictValue = std::getenv("MCELL_LAYER_RESTRICT");
-    if (layerRestrictValue != nullptr && layerRestrictValue[0] != '\0') {
-        std::stringstream restrictStream(layerRestrictValue);
-        std::string netSpec;
-        while (std::getline(restrictStream, netSpec, ';')) {
-            const std::size_t colonPos = netSpec.find(':');
-            if (colonPos == std::string::npos) {
-                continue;
-            }
-            const int netId = std::atoi(netSpec.substr(0, colonPos).c_str());
-            if (netId < 0) {
-                continue;
-            }
-            std::vector<int> layers;
-            std::stringstream layerStream(netSpec.substr(colonPos + 1U));
-            std::string layerSpec;
-            while (std::getline(layerStream, layerSpec, ',')) {
-                if (!layerSpec.empty()) {
-                    layers.push_back(std::atoi(layerSpec.c_str()));
-                }
-            }
-            this->assignLayerRestrict(
-                std::vector<std::size_t>{static_cast<std::size_t>(netId)},
-                std::vector<std::vector<int>>{layers});
-        }
-    }
-    if(fileName.find("case3") != std::string::npos){
-        this->xaxis = build_axis({0, 2, 4, 6, 8, 9}, requiredXCoors);
-        this->yaxis = build_axis(boundary[1], boundary[3], minPitchSize, requiredYCoors);
-    }else if(fileName.find("case4") != std::string::npos){
-        minPitchSize = 1000000 ; 
-        this->xaxis = build_axis2(boundary[0], boundary[2], minPitchSize, requiredXCoors);
-        this->yaxis = build_axis2(boundary[1], boundary[3], minPitchSize, requiredYCoors);
-    }else if(fileName.find("case5") != std::string::npos){
-        const auto readPitchEnv = [](const char* name, int defaultValue) {
-            const char* value = std::getenv(name);
-            if (value == nullptr) {
-                return defaultValue;
-            }
-            const int parsedValue = std::atoi(value);
-            return parsedValue > 0 ? parsedValue : defaultValue;
-        };
-        const int xPitch = readPitchEnv("MCELL_CASE5_X_PITCH", 3000);
-        const int yPitch = readPitchEnv("MCELL_CASE5_Y_PITCH", 3000);
-
-        const std::size_t netCount = 0 ;// requiredXCoors.size() / 2U;
-        std::vector<std::size_t> randomizedNetIds;
-        randomizedNetIds.reserve(netCount);
-        for (std::size_t netId = 0; netId < netCount; ++netId) {
-            randomizedNetIds.push_back(netId);
-        }
-        std::mt19937 generator(5U);
-        std::shuffle(randomizedNetIds.begin(), randomizedNetIds.end(), generator);
-
-        const std::size_t oneQuarterNetCount = netCount / 2U;
-        std::vector<std::size_t> restrictedNetIds;
-        std::vector<std::vector<int>> restrictedLayers;
-        restrictedNetIds.reserve(oneQuarterNetCount * 2U);
-        restrictedLayers.reserve(oneQuarterNetCount * 2U);
-        for (std::size_t index = 0; index < oneQuarterNetCount; ++index) {
-            restrictedNetIds.push_back(randomizedNetIds[index]);
-            restrictedLayers.push_back(std::vector<int>{0});
-        }
-        for (std::size_t index = oneQuarterNetCount;
-             index < oneQuarterNetCount * 2U;
-             ++index) {
-            restrictedNetIds.push_back(randomizedNetIds[index]);
-            restrictedLayers.push_back(std::vector<int>{1});
-        }
-        this->assignLayerRestrict(restrictedNetIds, restrictedLayers);
-        std::cout << "case5 random layer restriction: "
-                  << oneQuarterNetCount << " nets only layer 0, "
-                  << oneQuarterNetCount << " nets only layer 1\n";
-        this->xaxis = build_axis2(boundary[0], boundary[2], 10000, requiredXCoors);
-        this->yaxis = build_axis2(boundary[1], boundary[3], 10000, requiredYCoors);
-        // 450000 455000 458000 461000 477000 479000 483000 486000 488000 490000 492000 494000 499000 501000 505000 
-        // 450000 452500 455000 458000 461000 464000 466000 468000 470000 472000 474000 477000 479000 483000 486000 488000 490000 492000 494000 496500 499000 501000 505000 
-    }else if(fileName.find("bonus") != std::string::npos){
-        // 
-        this->xaxis = build_axis({2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 78 }, requiredXCoors);
-        this->yaxis = build_axis({2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 78 }, requiredYCoors);
-
-        // this->xaxis = build_axis2(boundary[0], boundary[2], 4, requiredXCoors);
-        // this->yaxis = build_axis2(boundary[1], boundary[3], 1000, requiredYCoors);
-    }else{
-        this->xaxis = build_axis(boundary[0], boundary[2], minPitchSize, requiredXCoors);
-        this->yaxis = build_axis(boundary[1], boundary[3], minPitchSize, requiredYCoors);
-    }
-
-    // this->simplificationMode = "h";
-    // this->pinWindowK = 1 ;
-// 修正wire length cost
-    const auto markPinAxes = [](const std::vector<int>& axis,
-                                std::vector<int> requiredCoors) {
-        std::sort(requiredCoors.begin(), requiredCoors.end());
-        requiredCoors.erase(std::unique(requiredCoors.begin(), requiredCoors.end()),
-                            requiredCoors.end());
-
-        std::vector<char> hasPin(axis.size(), 0);
-        for (std::size_t index = 0; index < axis.size(); ++index) {
-            hasPin[index] =
-                std::binary_search(requiredCoors.begin(), requiredCoors.end(), axis[index]);
-        }
-        return hasPin;
-    };
-    this->xAxisHasPin = markPinAxes(this->xaxis, requiredXCoors);
-    this->yAxisHasPin = markPinAxes(this->yaxis, requiredYCoors);
-
-    std::cout << "X axis:\n" ; for(auto& x : this->xaxis) std::cout << x << " " ; std::cout << "\n" ;
-    std::cout << "Y axis:\n" ; for(auto& y : this->yaxis) std::cout << y << " " ; std::cout << "\n" ;
-}
-
-int Router::get_bit(unsigned int th, int net) const {
-    return (net >> th) & 1 ;
-}
-
-std::vector<int> Router::build_grid_coordinates(int minCoor,
-                                                int maxCoor,
-                                                int pitch,
-                                                const std::vector<int>& requiredCoors) {
-    return RouterParameters::build_axis(minCoor, maxCoor, pitch, requiredCoors);
-}
-
-std::map<int, std::size_t> Router::build_coordinate_index(const std::vector<int>& coors) {
-    std::map<int, std::size_t> indexByCoor;
-    for (std::size_t index = 0; index < coors.size(); ++index) {
-        indexByCoor[coors[index]] = index;
-    }
-    return indexByCoor;
-}
-
-void Router::allocate_occupancy_grids() {
-    if (this->_maxLayer <= 0) {
-        throw std::runtime_error("Invalid max_layer: layer count must be positive");
-    }
-
-    this->_pointOccupiedNet.assign(
-        static_cast<std::size_t>(this->_maxLayer),
-        std::vector<std::vector<int>>(
-            this->_xCoors.size(),
-            std::vector<int>(this->_yCoors.size(), EMPTY_NET)));
-
-    this->_binEncodedNet.assign(
-        static_cast<std::size_t>(this->_maxLayer),
-        std::vector<std::vector<int>>(
-            this->_xCoors.size(),
-            std::vector<int>(this->_yCoors.size(), EMPTY_NET)));
-
-    this->_edgeOccupiedNet.assign(
-        static_cast<std::size_t>(this->_maxLayer),
-        std::vector<std::vector<EdgeOccupancy>>(
-            this->_xCoors.size(),
-            std::vector<EdgeOccupancy>(this->_yCoors.size())));
-}
-
-void Router::clear_occupancy_grids() {
-    for (std::size_t layerIndex = 0; layerIndex < this->_pointOccupiedNet.size(); ++layerIndex) {
-        for (std::size_t xIndex = 0; xIndex < this->_pointOccupiedNet[layerIndex].size(); ++xIndex) {
-            std::fill(this->_pointOccupiedNet[layerIndex][xIndex].begin(),
-                      this->_pointOccupiedNet[layerIndex][xIndex].end(),
-                      EMPTY_NET);
-        }
-    }
-
-    for (std::size_t layerIndex = 0; layerIndex < this->_binEncodedNet.size(); ++layerIndex) {
-        for (std::size_t xIndex = 0; xIndex < this->_binEncodedNet[layerIndex].size(); ++xIndex) {
-            std::fill(this->_binEncodedNet[layerIndex][xIndex].begin(),
-                      this->_binEncodedNet[layerIndex][xIndex].end(),
-                      EMPTY_NET);
-        }
-    }
-
-    for (std::size_t layerIndex = 0; layerIndex < this->_edgeOccupiedNet.size(); ++layerIndex) {
-        for (std::size_t xIndex = 0; xIndex < this->_edgeOccupiedNet[layerIndex].size(); ++xIndex) {
-            std::fill(this->_edgeOccupiedNet[layerIndex][xIndex].begin(),
-                      this->_edgeOccupiedNet[layerIndex][xIndex].end(),
-                      EdgeOccupancy());
-        }
-    }
-}
-
-std::size_t Router::get_node_id(std::size_t layerIndex, std::size_t xIndex, std::size_t yIndex) const {
-    return (layerIndex * this->_xCoors.size() + xIndex) * this->_yCoors.size() + yIndex;
-}
-
-std::size_t Router::get_pin_node_id(const Pin& pin) const {
-    const std::map<int, std::size_t>::const_iterator xIter = this->_xIndexByCoor.find(pin.x);
-    const std::map<int, std::size_t>::const_iterator yIter = this->_yIndexByCoor.find(pin.y);
-    if (xIter == this->_xIndexByCoor.end() || yIter == this->_yIndexByCoor.end()) {
-        throw std::runtime_error("Pin coordinate is missing from routing graph");
-    }
-    if (pin.layer < 0 || pin.layer >= this->_maxLayer) {
-        throw std::runtime_error("Pin layer is outside routing graph");
-    }
-
-    return this->get_node_id(static_cast<std::size_t>(pin.layer), xIter->second, yIter->second);
-}
-
-bool Router::find_graph_edge_id(std::size_t fromNode, std::size_t toNode, std::size_t& edgeId) const {
-    if (fromNode >= this->_adjacentEdgeIds.size() || toNode >= this->_graphNodes.size()) {
-        return false;
-    }
-
-    for (std::size_t index = 0; index < this->_adjacentEdgeIds[fromNode].size(); ++index) {
-        const std::size_t candidateEdgeId = this->_adjacentEdgeIds[fromNode][index];
-        const GraphEdge& edge = this->_graphEdges[candidateEdgeId];
-        if ((edge.fromNode == fromNode && edge.toNode == toNode) ||
-            (edge.fromNode == toNode && edge.toNode == fromNode)) {
-            edgeId = candidateEdgeId;
-            return true;
-        }
-    }
-
-    return false;
-}
-
-void Router::add_graph_edge(std::size_t fromNode, std::size_t toNode, int cost) {
-    const std::size_t edgeId = this->_graphEdges.size();
-    GraphEdge edge;
-    edge.fromNode = fromNode;
-    edge.toNode = toNode;
-    edge.cost = cost;
-    this->_graphEdges.push_back(edge);
-
-    this->_adjacentEdgeIds[fromNode].push_back(edgeId);
-    this->_adjacentEdgeIds[toNode].push_back(edgeId);
-}
-
-void Router::mark_pin_occupancy(std::size_t netId, const Pin& pin) {
-    if (pin.layer < 0 || pin.layer >= this->_maxLayer) {
-        throw std::runtime_error("Pin layer is outside max_layer");
-    }
-
-    const std::map<int, std::size_t>::const_iterator xIter = this->_xIndexByCoor.find(pin.x);
-    const std::map<int, std::size_t>::const_iterator yIter = this->_yIndexByCoor.find(pin.y);
-    if (xIter == this->_xIndexByCoor.end() || yIter == this->_yIndexByCoor.end()) {
-        throw std::runtime_error("Pin coordinate is missing from routing grid");
-    }
-
-    int& occupiedNet = this->_pointOccupiedNet[static_cast<std::size_t>(pin.layer)][xIter->second][yIter->second];
-    const int pinNet = static_cast<int>(netId);
-    if (occupiedNet != EMPTY_NET && occupiedNet != pinNet) {
-        throw std::runtime_error("Multiple nets occupy the same pin point");
-    }
-    occupiedNet = pinNet;
-}
-
-Router::Pin Router::get_node_pin(std::size_t nodeId) const {
-    if (nodeId >= this->_graphNodes.size()) {
-        throw std::runtime_error("Graph node id is out of range");
-    }
-
-    const GraphNode& node = this->_graphNodes[nodeId];
-    Pin pin;
-    pin.x = this->_xCoors[node.xIndex];
-    pin.y = this->_yCoors[node.yIndex];
-    pin.layer = static_cast<int>(node.layerIndex);
-    return pin;
-}
-
-bool Router::mark_node_occupancy(std::size_t netId, std::size_t nodeId) {
-    const GraphNode& node = this->_graphNodes[nodeId];
-    int& occupiedNet = this->_pointOccupiedNet[node.layerIndex][node.xIndex][node.yIndex];
-    const int currentNet = static_cast<int>(netId);
-    if (occupiedNet != EMPTY_NET && occupiedNet != currentNet) {
-        return false;
-    }
-    occupiedNet = currentNet;
-    return true;
-}
-
-bool Router::mark_edge_occupancy(std::size_t netId, std::size_t edgeId) {
-    const GraphEdge& edge = this->_graphEdges[edgeId];
-    const GraphNode& fromNode = this->_graphNodes[edge.fromNode];
-    const GraphNode& toNode = this->_graphNodes[edge.toNode];
-    const int currentNet = static_cast<int>(netId);
-
-    int* occupiedNet = nullptr;
-    if (fromNode.layerIndex != toNode.layerIndex) {
-        const std::size_t layerIndex = std::min(fromNode.layerIndex, toNode.layerIndex);
-        occupiedNet = &this->_edgeOccupiedNet[layerIndex][fromNode.xIndex][fromNode.yIndex].viaEdgeNet;
-    } else if (fromNode.xIndex != toNode.xIndex) {
-        const std::size_t xIndex = std::min(fromNode.xIndex, toNode.xIndex);
-        occupiedNet = &this->_edgeOccupiedNet[fromNode.layerIndex][xIndex][fromNode.yIndex].xEdgeNet;
-    } else if (fromNode.yIndex != toNode.yIndex) {
-        const std::size_t yIndex = std::min(fromNode.yIndex, toNode.yIndex);
-        occupiedNet = &this->_edgeOccupiedNet[fromNode.layerIndex][fromNode.xIndex][yIndex].yEdgeNet;
-    } else {
-        return false;
-    }
-
-    if (*occupiedNet != EMPTY_NET && *occupiedNet != currentNet) {
-        return false;
-    }
-    *occupiedNet = currentNet;
-    return true;
-}
-
-bool Router::build_path_from_selected_edges(std::size_t netId,
-                                            const std::vector<char>& selectedEdges,
-                                            std::vector<Pin>& path) const {
-    const std::size_t sourceNode = this->get_pin_node_id(this->_nets[netId].source);
-    const std::size_t targetNode = this->get_pin_node_id(this->_nets[netId].target);
-
-    std::vector<std::vector<std::pair<std::size_t, std::size_t>>> selectedAdj(this->_graphNodes.size());
-    for (std::size_t edgeId = 0; edgeId < selectedEdges.size(); ++edgeId) {
-        if (!selectedEdges[edgeId]) {
-            continue;
-        }
-        const GraphEdge& edge = this->_graphEdges[edgeId];
-        selectedAdj[edge.fromNode].push_back(std::make_pair(edge.toNode, edgeId));
-        selectedAdj[edge.toNode].push_back(std::make_pair(edge.fromNode, edgeId));
-    }
-
-    std::vector<int> parentNode(this->_graphNodes.size(), -1);
-    std::queue<std::size_t> queue;
-
-    parentNode[sourceNode] = static_cast<int>(sourceNode);
-    queue.push(sourceNode);
-
-    while (!queue.empty() && parentNode[targetNode] == -1) {
-        const std::size_t nodeId = queue.front();
-        queue.pop();
-
-        for (std::size_t index = 0; index < selectedAdj[nodeId].size(); ++index) {
-            const std::size_t nextNode = selectedAdj[nodeId][index].first;
-            if (parentNode[nextNode] != -1) {
-                continue;
-            }
-
-            parentNode[nextNode] = static_cast<int>(nodeId);
-            queue.push(nextNode);
-        }
-    }
-
-    if (parentNode[targetNode] == -1) {
-        std::vector<char> visitedEdge(selectedEdges.size(), 0);
-        path.clear();
-        for (std::size_t edgeId = 0; edgeId < selectedEdges.size(); ++edgeId) {
-            if (!selectedEdges[edgeId] || visitedEdge[edgeId]) {
-                continue;
-            }
-
-            const GraphEdge& startEdge = this->_graphEdges[edgeId];
-            std::vector<std::size_t> stack;
-            stack.push_back(startEdge.fromNode);
-
-            while (!stack.empty()) {
-                const std::size_t nodeId = stack.back();
-                bool advanced = false;
-                if (path.empty() ||
-                    path.back().x != this->get_node_pin(nodeId).x ||
-                    path.back().y != this->get_node_pin(nodeId).y ||
-                    path.back().layer != this->get_node_pin(nodeId).layer) {
-                    path.push_back(this->get_node_pin(nodeId));
-                }
-
-                for (std::size_t index = 0; index < selectedAdj[nodeId].size(); ++index) {
-                    const std::size_t nextNode = selectedAdj[nodeId][index].first;
-                    const std::size_t nextEdgeId = selectedAdj[nodeId][index].second;
-                    if (visitedEdge[nextEdgeId]) {
-                        continue;
-                    }
-
-                    visitedEdge[nextEdgeId] = 1;
-                    stack.push_back(nextNode);
-                    path.push_back(this->get_node_pin(nextNode));
-                    advanced = true;
-                    break;
-                }
-
-                if (!advanced) {
-                    stack.pop_back();
-                    if (!stack.empty()) {
-                        path.push_back(this->get_node_pin(stack.back()));
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    std::vector<std::size_t> mainPathReversed;
-    for (std::size_t nodeId = targetNode;
-         nodeId != sourceNode;
-         nodeId = static_cast<std::size_t>(parentNode[nodeId])) {
-        mainPathReversed.push_back(nodeId);
-    }
-    mainPathReversed.push_back(sourceNode);
-
-    std::vector<std::size_t> trailNodes;
-    for (std::vector<std::size_t>::const_reverse_iterator iter = mainPathReversed.rbegin();
-         iter != mainPathReversed.rend();
-         ++iter) {
-        trailNodes.push_back(*iter);
-    }
-
-    std::vector<char> edgeAlreadyInTrail(selectedEdges.size(), 0);
-    for (std::size_t index = 1; index < trailNodes.size(); ++index) {
-        std::size_t edgeId = 0;
-        if (this->find_graph_edge_id(trailNodes[index - 1U], trailNodes[index], edgeId)) {
-            edgeAlreadyInTrail[edgeId] = 1;
-        }
-    }
-
-    for (std::size_t edgeId = 0; edgeId < selectedEdges.size(); ++edgeId) {
-        if (!selectedEdges[edgeId] || edgeAlreadyInTrail[edgeId]) {
-            continue;
-        }
-        const GraphEdge& edge = this->_graphEdges[edgeId];
-
-        std::size_t attachIndex = trailNodes.size();
-        std::size_t branchNode = edge.toNode;
-        for (std::size_t index = 0; index < trailNodes.size(); ++index) {
-            if (trailNodes[index] == edge.fromNode) {
-                attachIndex = index;
-                branchNode = edge.toNode;
-                break;
-            }
-            if (trailNodes[index] == edge.toNode) {
-                attachIndex = index;
-                branchNode = edge.fromNode;
-                break;
-            }
-        }
-        if (attachIndex == trailNodes.size()) {
-            continue;
-        }
-
-        std::vector<std::size_t> expandedTrail;
-        expandedTrail.reserve(trailNodes.size() + 2U);
-        for (std::size_t index = 0; index <= attachIndex; ++index) {
-            expandedTrail.push_back(trailNodes[index]);
-        }
-        expandedTrail.push_back(branchNode);
-        expandedTrail.push_back(trailNodes[attachIndex]);
-        for (std::size_t index = attachIndex + 1U; index < trailNodes.size(); ++index) {
-            expandedTrail.push_back(trailNodes[index]);
-        }
-        trailNodes.swap(expandedTrail);
-        edgeAlreadyInTrail[edgeId] = 1;
-    }
-
-    path.clear();
-    for (std::vector<std::size_t>::const_iterator iter = trailNodes.begin();
-         iter != trailNodes.end();
-         ++iter) {
-        path.push_back(this->get_node_pin(*iter));
-    }
-
-    return true;
-}
-
-bool Router::selected_edges_satisfy_accept_condition(std::size_t netId,
-                                                     const std::vector<char>& selectedEdges,
-                                                     const std::vector<char>& selectedNodes,
-                                                     std::vector<Pin>& path) const {
-    const std::size_t sourceNode = this->get_pin_node_id(this->_nets[netId].source);
-    const std::size_t targetNode = this->get_pin_node_id(this->_nets[netId].target);
-    if (!selectedNodes[sourceNode] || !selectedNodes[targetNode]) {
-        return false;
-    }
-
-    int sourceDegree = 0;
-    int targetDegree = 0;
-    for (std::size_t index = 0; index < this->_adjacentEdgeIds[sourceNode].size(); ++index) {
-        sourceDegree += selectedEdges[this->_adjacentEdgeIds[sourceNode][index]] ? 1 : 0;
-    }
-    for (std::size_t index = 0; index < this->_adjacentEdgeIds[targetNode].size(); ++index) {
-        targetDegree += selectedEdges[this->_adjacentEdgeIds[targetNode][index]] ? 1 : 0;
-    }
-    if (sourceDegree == 0 || targetDegree == 0) {
-        return false;
-    }
-
-    if (!this->build_path_from_selected_edges(netId, selectedEdges, path)) {
-        return false;
-    }
-
-    return true;
-}
-
-std::vector<Router::Pin> Router::build_preview_path(const Net& net) const {
-    std::vector<Pin> path;
-    path.push_back(net.source);
-
-    Pin current = net.source;
-    if (current.layer != net.target.layer) {
-        current.layer = net.target.layer;
-        path.push_back(current);
-    }
-    if (current.x != net.target.x) {
-        current.x = net.target.x;
-        path.push_back(current);
-    }
-    if (current.y != net.target.y) {
-        current.y = net.target.y;
-        path.push_back(current);
-    }
-
-    if (path.back().x != net.target.x ||
-        path.back().y != net.target.y ||
-        path.back().layer != net.target.layer) {
-        path.push_back(net.target);
-    }
-
-    return path;
-}
-
-void Router::readCircuitSpec(std::ifstream& inputFile) {
-    this->readCircuitSpec(inputFile, std::string());
-}
-
-void Router::readCircuitSpec(std::ifstream& inputFile, const std::string& specFileName) {
-    std::string keyword;
-    int netCount = 0;
-
-    if (!(inputFile >> keyword) || keyword != "max_layer" || !(inputFile >> this->_maxLayer)) {
-        throw std::runtime_error("Failed to read max_layer");
-    }
-    if (!(inputFile >> keyword) || keyword != "boundary" ||
-        !(inputFile >> this->_boundary[0] >> this->_boundary[1] >> this->_boundary[2] >> this->_boundary[3])) {
-        throw std::runtime_error("Failed to read boundary");
-    }
-    if (!(inputFile >> keyword) || keyword != "min_pitch_size" || !(inputFile >> this->_minPitchSize)) {
-        throw std::runtime_error("Failed to read min_pitch_size");
-    }
-    if (!(inputFile >> keyword) || keyword != "via_cost" || !(inputFile >> this->_viaCost)) {
-        throw std::runtime_error("Failed to read via_cost");
-    }
-    if (!(inputFile >> keyword) || keyword != "nets" || !(inputFile >> netCount)) {
-        throw std::runtime_error("Failed to read nets");
-    }
-    if (netCount < 0) {
-        throw std::runtime_error("Invalid nets: net count cannot be negative");
-    }
-
-    this->_nets.clear();
-    this->_nets.reserve(static_cast<std::size_t>(netCount));
-    this->_routingPaths.clear();
-
-    this->_codeLength = (netCount==1) ? 1 : std::ceil(std::log2(netCount))  ;
-    std::cout << "Code Length: " << this->_codeLength << "\n" ;
+using namespace std ; 
  
-    std::vector<int> requiredXCoors;
-    std::vector<int> requiredYCoors;
-    requiredXCoors.reserve(static_cast<std::size_t>(netCount) * 2U);
-    requiredYCoors.reserve(static_cast<std::size_t>(netCount) * 2U);
+Router::Router() : _startTime(chrono::steady_clock::now()) {}
 
-    for (int netId = 0; netId < netCount; ++netId) {
+ostream& operator<<(ostream& os, const Pin& pin) {
+    os << "(" << pin.x << " " << pin.y << " " << pin.z << ")" ;
+    return os ; 
+}
+
+ostream& operator<<(ostream& os, const Net& net) {
+    os << net.name << " " << net.id << " | " << net.source << " -> " << net.target ;
+    return os ; 
+}
+
+bool Net::isPinNode(int x, int y, int z) const {
+    return (source.x == x && source.y == y && source.z == z) ||
+           (target.x == x && target.y == y && target.z == z) ;
+}
+
+bool Variable::operator<(const Variable& other) const {
+    if (name != other.name) return name < other.name ;
+    return negate < other.negate ;
+}
+
+ostream& operator<<(ostream& os, const Variable& var) {
+    if (var.negate) os << "-" ; os << var.name ;
+    return os ;
+}
+
+ostream& operator<<(ostream& os, const Clause& clause) {
+    os << clause.cost ;
+    for (const Variable& var : clause.summationTerms) os << " " << var ;
+    os << " 0" ;
+    return os ;
+}
+
+ostream& operator<<(ostream& os, const Direction& dir) {
+    switch (dir) {
+        case LEFT: os << "LEFT"; break ;
+        case RIGHT: os << "RIGHT"; break ;
+        case DOWN: os << "DOWN"; break ;
+        case UP: os << "UP"; break ;
+        case BACKWARD: os << "BACKWARD"; break ;
+        case FORWARD: os << "FORWARD"; break ;
+        default: throw runtime_error("Invalid direction") ;
+    }
+    return os ;
+}
+
+Pin Pin::to(const Direction& dir) const {
+    Pin next = *this ;
+    switch (dir) {
+        case LEFT: --next.x; break ;
+        case RIGHT: ++next.x; break ;
+        case DOWN: --next.y; break ;
+        case UP: ++next.y; break ;
+        case BACKWARD: --next.z; break ;
+        case FORWARD: ++next.z; break ;
+        default: throw runtime_error("Invalid direction") ;
+    }
+    return next ;
+}
+
+Pin Pin::from(const Direction& dir) const {
+    Pin previous = *this ;
+    switch (dir) {
+        case LEFT: ++previous.x; break ;
+        case RIGHT: --previous.x; break ;
+        case DOWN: ++previous.y; break ;
+        case UP: --previous.y; break ;
+        case BACKWARD: ++previous.z; break ;
+        case FORWARD: --previous.z; break ;
+        default: throw runtime_error("Invalid direction") ;
+    }
+    return previous ;
+}
+
+bool Boundary::in(const Pin& pin) const {
+    return minCorner.x <= pin.x && pin.x <= maxCorner.x &&
+           minCorner.y <= pin.y && pin.y <= maxCorner.y &&
+           minCorner.z <= pin.z && pin.z <= maxCorner.z ;
+}
+
+vector<Variable> NetVariables::incidentEdges(int x, int y, int z, int numOfCols, int numOfRows, int numOfLayers) const {
+    vector<Variable> vars ;
+    const int col = x ;
+    const int row = y ;
+    const int layer = z ;
+
+    if (col + 1 < numOfCols) vars.push_back(varHorizontal[layer][row][col]) ;
+    if (col > 0) vars.push_back(varHorizontal[layer][row][col - 1]) ;
+
+    if (row + 1 < numOfRows) vars.push_back(varVertical[layer][row][col]) ;
+    if (row > 0) vars.push_back(varVertical[layer][row - 1][col]) ;
+
+    if (layer + 1 < numOfLayers) vars.push_back(varVia[layer][row][col]) ;
+    if (layer > 0) vars.push_back(varVia[layer - 1][row][col]) ;
+
+    return vars ;
+}
+
+void Router::_createCoordinates() {
+    _xCoordinates.clear() ;
+    _yCoordinates.clear() ;
+
+    set<int> xPins, yPins ;
+
+
+    for (const Net& net : _nets) {
+        xPins.insert(net.source.x) ;
+        xPins.insert(net.target.x) ;
+        yPins.insert(net.source.y) ;
+        yPins.insert(net.target.y) ;
+    }
+    cout << *prev(xPins.end()) << " " << _boundary.maxCorner.x << " " << _config.interpolateDistance << "\n" ;
+    if(*xPins.begin()-_boundary.minCorner.x >= _config.interpolateDistance) xPins.insert(_boundary.minCorner.x) ;
+    if(_boundary.maxCorner.x - *prev(xPins.end())>= _config.interpolateDistance) xPins.insert(_boundary.maxCorner.x) ;
+
+    if(*yPins.begin()-_boundary.minCorner.y >= _config.interpolateDistance) yPins.insert(_boundary.minCorner.y) ;
+    if(_boundary.maxCorner.y - *prev(yPins.end())>= _config.interpolateDistance) yPins.insert(_boundary.maxCorner.y) ;
+    auto buildCoordinates = [this](const set<int>& pinCoordinates) {
+        if (_minPitchSize <= 0) throw runtime_error("min_pitch_size must be positive") ;
+
+        vector<int> coordinates(pinCoordinates.begin(), pinCoordinates.end()) ;
+
+        if(_config.interpolateStrategy == "PinOnly"){
+            return coordinates ;
+        }else if(_config.interpolateStrategy == "Middle"){
+            vector<int> expanded = {coordinates.front() } ;
+            for (size_t index = 1; index < coordinates.size(); ++index) {
+                const int left = coordinates[index - 1], right = coordinates[index] ;
+                for (int candidate = left + _config.interpolateDistance; candidate <= right - _config.interpolateDistance; candidate += _config.interpolateDistance) expanded.push_back(candidate) ;
+                expanded.push_back(right) ;
+            }
+            return expanded ;
+        }else if(_config.interpolateStrategy == "EveryKPin"){
+            if (_config.everyKPinInterval <= 0) {
+                throw runtime_error("everyKPinInterval must be positive for EveryKPin") ;
+            }
+            if (_config.interpolateDistance <= 0) {
+                throw runtime_error("interpolateDistance must be positive") ;
+            }
+
+            vector<int> expanded = {coordinates.front()} ;
+            int pinsUntilInsertion = _config.everyKPinInterval ;
+            bool insertionPending = false ;
+
+            for (size_t index = 0; index + 1 < coordinates.size(); ++index) {
+                const int left = coordinates[index], right = coordinates[index + 1] ;
+
+                if (!insertionPending && --pinsUntilInsertion == 0) {
+                    insertionPending = true ;
+                }
+
+                const long long gap = static_cast<long long>(right) - left ;
+                if (insertionPending && gap >= 2LL * _config.interpolateDistance) {
+                    const int candidate = static_cast<int>(static_cast<long long>(left) + gap / 2) ;
+                    expanded.push_back(candidate) ;
+                    insertionPending = false ;
+                    pinsUntilInsertion = _config.everyKPinInterval ;
+                }
+
+                expanded.push_back(right) ;
+            }
+
+            return expanded ;
+        }else{
+            throw runtime_error("Invalid interpolateStrategy: " + _config.interpolateStrategy) ;
+        }
+    } ;
+
+    _xCoordinates = buildCoordinates(xPins) ;
+    _yCoordinates = buildCoordinates(yPins) ; 
+
+}
+void Router::readCircuitSpec(ifstream& inputFile) {
+    string keyword;
+    int layers, netCount ; 
+
+    if (!(inputFile >> keyword) || keyword != "max_layer" || !(inputFile >> layers)) {
+        throw runtime_error("Failed to read max_layer");
+    }
+
+    if (!(inputFile >> keyword) || keyword != "boundary" ||
+        !(inputFile >> _boundary.minCorner.x >> _boundary.minCorner.y
+                    >> _boundary.maxCorner.x >> _boundary.maxCorner.y)) {
+        throw runtime_error("Failed to read boundary");
+    }
+
+    if (!(inputFile >> keyword) || keyword != "min_pitch_size" || !(inputFile >> _minPitchSize)) {
+        throw runtime_error("Failed to read min_pitch_size");
+    }
+
+    if (!(inputFile >> keyword) || keyword != "via_cost" || !(inputFile >> _viaCost)) {
+        throw runtime_error("Failed to read via_cost");
+    }
+
+    if (!(inputFile >> keyword) || keyword != "nets" || !(inputFile >> netCount)) {
+        throw runtime_error("Failed to read nets");
+    }
+
+    if (netCount < 0) {
+        throw runtime_error("Invalid nets: net count cannot be negative");
+    }
+
+   
+    _codeLength = (netCount==1) ? 1 : ceil(log2(netCount)) ; 
+
+    _nets.clear() ;
+    for(int i = 0; i<netCount; ++i){
         Net net;
-        if (!(inputFile >> net.name
-              >> net.source.x >> net.source.y >> net.source.layer
-              >> net.target.x >> net.target.y >> net.target.layer)) {
-            throw std::runtime_error("Failed to read net specification");
+        if (!(inputFile >> net.name >> net.source.x >> net.source.y >> net.source.z >> net.target.x >> net.target.y >> net.target.z)) {
+            throw runtime_error("Failed to read net specification");
         }
-
-        requiredXCoors.push_back(net.source.x);
-        requiredXCoors.push_back(net.target.x);
-        requiredYCoors.push_back(net.source.y);
-        requiredYCoors.push_back(net.target.y);
-        this->_nets.push_back(net);
-    }
-
-    this->_parameters.initialize(specFileName,
-                                 this->_boundary,
-                                 this->_minPitchSize,
-                                 requiredXCoors,
-                                 requiredYCoors);
-    this->_xCoors = this->_parameters.xaxis;
-    this->_yCoors = this->_parameters.yaxis;
-    this->_xIndexByCoor = build_coordinate_index(this->_xCoors);
-    this->_yIndexByCoor = build_coordinate_index(this->_yCoors);
-
-    this->allocate_occupancy_grids();
-
-    for (std::size_t netId = 0; netId < this->_nets.size(); ++netId) {
-        this->mark_pin_occupancy(netId, this->_nets[netId].source);
-        this->mark_pin_occupancy(netId, this->_nets[netId].target);
-    }
-}
-
-void Router::assignLayerRestrict(const std::vector<std::size_t>& netIds,
-                                 const std::vector<std::vector<int>>& allowedLayers) {
-    this->_parameters.assignLayerRestrict(netIds, allowedLayers);
-}
-
-void Router::generateGraph() {
-    if (this->_xCoors.empty() || this->_yCoors.empty() || this->_maxLayer <= 0) {
-        throw std::runtime_error("Cannot generate graph before reading circuit spec");
-    }
-
-    this->allocate_occupancy_grids();
-    this->clear_occupancy_grids();
-
-    const std::size_t layerCount = static_cast<std::size_t>(this->_maxLayer);
-    const std::size_t nodeCount = layerCount * this->_xCoors.size() * this->_yCoors.size();
-
-    this->_graphNodes.clear();
-    this->_graphNodes.reserve(nodeCount);
-    this->_graphEdges.clear();
-    this->_adjacentEdgeIds.assign(nodeCount, std::vector<std::size_t>());
-
-    for (std::size_t layerIndex = 0; layerIndex < layerCount; ++layerIndex) {
-        for (std::size_t xIndex = 0; xIndex < this->_xCoors.size(); ++xIndex) {
-            for (std::size_t yIndex = 0; yIndex < this->_yCoors.size(); ++yIndex) {
-                GraphNode node;
-                node.xIndex = xIndex;
-                node.yIndex = yIndex;
-                node.layerIndex = layerIndex;
-                this->_graphNodes.push_back(node);
-            }
-        }
-    }
-    // std::cout << layerCount << " " << this->_xCoors.size() << " " << this->_yCoors.size() << "\n" ;
-    // std::cout << this->_graphNodes.size() << "\n" ;
-
-    for (std::size_t layerIndex = 0; layerIndex < layerCount; ++layerIndex) {
-        for (std::size_t xIndex = 0; xIndex < this->_xCoors.size(); ++xIndex) {
-            for (std::size_t yIndex = 0; yIndex < this->_yCoors.size(); ++yIndex) {
-                const std::size_t currentNode = this->get_node_id(layerIndex, xIndex, yIndex);
-                if (xIndex + 1U < this->_xCoors.size()) {
-                    this->add_graph_edge(currentNode,
-                                         this->get_node_id(layerIndex, xIndex + 1U, yIndex),
-                                         this->_xCoors[xIndex + 1U] - this->_xCoors[xIndex]);
-                }
-                if (yIndex + 1U < this->_yCoors.size()) {
-                    this->add_graph_edge(currentNode,
-                                         this->get_node_id(layerIndex, xIndex, yIndex + 1U),
-                                         this->_yCoors[yIndex + 1U] - this->_yCoors[yIndex]);
-                }
-                if (layerIndex + 1U < layerCount) {
-                    this->add_graph_edge(currentNode,
-                                         this->get_node_id(layerIndex + 1U, xIndex, yIndex),
-                                         this->_viaCost);
-                }
-            }
-        }
-    }
-
-    for (std::size_t netId = 0; netId < this->_nets.size(); ++netId) {
-        this->mark_pin_occupancy(netId, this->_nets[netId].source);
-        this->mark_pin_occupancy(netId, this->_nets[netId].target);
-    }
-}
-
-void Router::generateClauses(std::ofstream& outputFile) {
-    if (this->_graphNodes.empty() || this->_graphEdges.empty()) {
-        this->generateGraph();
-    }
-
-    const std::size_t netCount = this->_nets.size();
-    const std::size_t layerCount = static_cast<std::size_t>(this->_maxLayer);
-    const std::size_t rowCount = this->_yCoors.size();
-    const std::size_t colCount = this->_xCoors.size();
-    const std::size_t codeLength = static_cast<std::size_t>(this->_codeLength);
-
-    std::cout << "# of Nets: " << netCount << "\n";
-    std::cout << "# of Layers: " << layerCount << "\n";
-    std::cout << "# of Rows: " << rowCount << "\n";
-    std::cout << "# of Cols: " << colCount << "\n";
-    std::cout << "Code Length: " << codeLength << "\n";
-
-    this->_maxSatVarCount = 0;
-
-    const auto makeGrid = [layerCount, rowCount, colCount](std::size_t lastDim) {
-        return GridVarIdTable(
-            layerCount,
-            std::vector<std::vector<std::vector<int>>>(
-                rowCount,
-                std::vector<std::vector<int>>(
-                    colCount,
-                    std::vector<int>(lastDim, 0))));
-    };
-
-    this->_binStrIds = makeGrid(codeLength);
-    this->_horIds = makeGrid(netCount);
-    this->_verIds = makeGrid(netCount);
-    this->_viaIds = makeGrid(netCount);
-    std::vector<std::string> varNames(1U);
-
-    // Binary string variables b(z, y, x, i).
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t bit = 0; bit < codeLength; ++bit) {
-                    this->_binStrIds[layer][row][col][bit] = ++this->_maxSatVarCount;
-                    std::ostringstream name;
-                    name << "b_" << layer << '_' << row << '_' << col << '_' << bit;
-                    varNames.push_back(name.str());
-                }
-            }
-        }
+        net.id = _nets.size() ;
+        _nets.push_back(net) ; 
     }
 
     
+    _config = Configuration() ; _config.interpolateDistance = _minPitchSize ;
+    
+    
+    
+    _boundary.minCorner.z = 0 ; _boundary.maxCorner.z = layers - 1 ;
+    _numOfLayers = layers ; 
+    _numOfNets = netCount ; 
+    
 
-    // Vertical edge selector variables A_v(z, y, x, n).
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    this->_verIds[layer][row][col][net] = ++this->_maxSatVarCount;
-                    std::ostringstream name;
-                    name << "A_v_" << layer << '_' << row << '_' << col << '_' << net;
-                    varNames.push_back(name.str());
+
+    
+    
+    cout << "Code Length: " << _codeLength << "\n" ;
+    cout << "Boundary: " << _boundary.minCorner << " " << _boundary.maxCorner << "\n" ;
+    cout << "# of layers: " << _numOfLayers << "\n";
+    cout << "# of pins: " << _numOfNets << "\n";
+}
+
+int Router::_getHardWeight(){
+    int maxWeight = numeric_limits<int>::min() ; 
+    maxWeight = max(maxWeight, _viaCost) ; 
+
+    for(auto& coordinates : {_xCoordinates, _yCoordinates}){
+        for(int i=0; i+1<coordinates.size(); ++i){
+            maxWeight = max(maxWeight, coordinates[i+1]-coordinates[i]) ; 
+        }
+    }
+
+    return maxWeight+1 ; // larger than via_cost and any length of any edge
+}
+
+void Router::_createVariableIDs(const vector<Clause>& clauses) {
+    _var2ID.clear() ;
+    _ID2Var.clear() ;
+
+    int nextID = 1 ;
+    for (const Clause& clause : clauses) {
+        for (const Variable& var : clause.summationTerms) {
+            const Variable baseVar{var.name, false} ;
+            if (_var2ID.count(baseVar)) continue ;
+            _var2ID[baseVar] = nextID ;
+            _ID2Var[nextID] = baseVar ;
+            ++nextID ;
+        }
+    }
+}
+
+void Router::_reduceRedundantClauses(const vector<Clause>& clauses, vector<Clause>& result) {
+    _fixedVariableValues.clear() ;
+    result = clauses ;
+
+    bool assignmentAdded = true ;
+    while (assignmentAdded) {
+        assignmentAdded = false ;
+        vector<Clause> reducedClauses ;
+
+        for (const Clause& clause : result) {
+            bool satisfied = false ;
+            Clause reducedClause{clause.cost, {}} ;
+
+            for (const Variable& literal : clause.summationTerms) {
+                auto fixedIt = _fixedVariableValues.find(literal.name) ;
+                if (fixedIt == _fixedVariableValues.end()) {
+                    reducedClause.summationTerms.push_back(literal) ;
+                    continue ;
+                }
+
+                const bool literalValue = literal.negate ? !fixedIt->second : fixedIt->second ;
+                if (literalValue) {
+                    satisfied = true ;
+                    break ;
                 }
             }
-        }
-    }
 
-    // Horizontal edge selector variables A_h(z, y, x, n).
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    this->_horIds[layer][row][col][net] = ++this->_maxSatVarCount;
-                    std::ostringstream name;
-                    name << "A_h_" << layer << '_' << row << '_' << col << '_' << net;
-                    varNames.push_back(name.str());
+            if (satisfied) continue ;
+
+            if (clause.cost >= _hardWeight) {
+                if (reducedClause.summationTerms.empty()) {
+                    throw runtime_error("Hard clauses are contradictory during redundant clause reduction") ;
                 }
-            }
-        }
-    }
-    // Via edge selector variables A_via(z, y, x, n).
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    this->_viaIds[layer][row][col][net] = ++this->_maxSatVarCount;
-                    std::ostringstream name;
-                    name << "A_via_" << layer << '_' << row << '_' << col << '_' << net;
-                    varNames.push_back(name.str());
-                }
-            }
-        }
-    }
 
-    std::vector<std::vector<int>> hardClauses;
-    const auto appendHardClause = [&hardClauses](const std::vector<int>& literals) {
-        hardClauses.push_back(literals);
-    };
-
-    std::vector<std::string> softClauses;
-    std::vector<std::string> readableSoftClauses;
-    long long softWeightSum = 0;
-    const auto appendSoftClause = [&softClauses, &readableSoftClauses, &softWeightSum, &varNames](long long weight, const std::vector<int>& literals) {
-        std::ostringstream stream;
-        std::ostringstream readableStream;
-        stream << weight;
-        readableStream << weight;
-        for (std::size_t index = 0; index < literals.size(); ++index) {
-            const int literal = literals[index];
-            const int varId = std::abs(literal);
-            stream << ' ' << literal;
-            readableStream << ' ';
-            if (literal < 0) {
-                readableStream << '-';
-            }
-            if (varId > 0 && static_cast<std::size_t>(varId) < varNames.size()) {
-                readableStream << varNames[static_cast<std::size_t>(varId)];
-            } else {
-                readableStream << varId;
-            }
-        }
-        stream << " 0";
-        readableStream << " 0";
-        softClauses.push_back(stream.str());
-        readableSoftClauses.push_back(readableStream.str());
-        softWeightSum += weight;
-    };
-
-    const auto makeAvailabilityGrid = [layerCount, rowCount, colCount](char value) {
-        return EdgeAvailabilityGrid(
-            layerCount,
-            std::vector<std::vector<char>>(
-                rowCount,
-                std::vector<char>(colCount, value)));
-    };
-    this->_horEdgeAvailable = makeAvailabilityGrid(0);
-    this->_verEdgeAvailable = makeAvailabilityGrid(0);
-    this->_viaEdgeAvailable = makeAvailabilityGrid(0);
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                this->_horEdgeAvailable[layer][row][col] = col + 1U < colCount;
-                this->_verEdgeAvailable[layer][row][col] = row + 1U < rowCount;
-                this->_viaEdgeAvailable[layer][row][col] = layer + 1U < layerCount;
-            }
-        }
-    }
-
-    std::string simplifyMode = this->_parameters.simplificationMode;
-    std::transform(simplifyMode.begin(), simplifyMode.end(), simplifyMode.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    const bool simplifyHorizontal =
-        simplifyMode == "horizontal" || simplifyMode == "h" || simplifyMode == "both";
-    const bool simplifyVertical =
-        simplifyMode == "vertical" || simplifyMode == "v" || simplifyMode == "both";
-    const int pinWindowK = std::max(0, this->_parameters.pinWindowK);
-
-    std::vector<std::vector<char>> xAxisHasPinOnLayer(
-        layerCount,
-        std::vector<char>(colCount, 0));
-    std::vector<std::vector<char>> yAxisHasPinOnLayer(
-        layerCount,
-        std::vector<char>(rowCount, 0));
-    for (std::size_t net = 0; net < netCount; ++net) {
-        const Pin pins[2] = {this->_nets[net].source, this->_nets[net].target};
-        for (const Pin& pin : pins) {
-            const std::map<int, std::size_t>::const_iterator xIter = this->_xIndexByCoor.find(pin.x);
-            const std::map<int, std::size_t>::const_iterator yIter = this->_yIndexByCoor.find(pin.y);
-            if (xIter == this->_xIndexByCoor.end() || yIter == this->_yIndexByCoor.end() ||
-                pin.layer < 0 || static_cast<std::size_t>(pin.layer) >= layerCount) {
-                continue;
-            }
-            const std::size_t layer = static_cast<std::size_t>(pin.layer);
-            xAxisHasPinOnLayer[layer][xIter->second] = 1;
-            yAxisHasPinOnLayer[layer][yIter->second] = 1;
-        }
-    }
-
-    if (simplifyHorizontal) {
-        for (std::size_t layer = 0; layer < layerCount; ++layer) {
-            for (std::size_t row = 0; row < rowCount; ++row) {
-                if (yAxisHasPinOnLayer[layer][row]) {
-                    for (std::size_t col = 0; col + 1U < colCount; ++col) {
-                        this->_horEdgeAvailable[layer][row][col] = 0;
+                if (reducedClause.summationTerms.size() == 1) {
+                    const Variable& literal = reducedClause.summationTerms.front() ;
+                    const bool fixedValue = !literal.negate ;
+                    auto [fixedIt, inserted] = _fixedVariableValues.insert({literal.name, fixedValue}) ;
+                    if (!inserted && fixedIt->second != fixedValue) {
+                        throw runtime_error("Conflicting fixed value for variable: " + literal.name) ;
                     }
+                    assignmentAdded = assignmentAdded || inserted ;
+                    continue ;
+                }
+            }
+
+            reducedClauses.push_back(move(reducedClause)) ;
+        }
+
+        result.swap(reducedClauses) ;
+    }
+}
+
+Pin Router::_gridIndexOf(const Pin& pin) const {
+    auto xIt = find(_xCoordinates.begin(), _xCoordinates.end(), pin.x) ;
+    auto yIt = find(_yCoordinates.begin(), _yCoordinates.end(), pin.y) ;
+    if (xIt == _xCoordinates.end() || yIt == _yCoordinates.end()) {
+        throw runtime_error("Pin coordinate not found in routing grid") ;
+    }
+    return Pin{
+        static_cast<int>(xIt - _xCoordinates.begin()),
+        static_cast<int>(yIt - _yCoordinates.begin()),
+        pin.z
+    } ;
+}
+
+void Router::_buildNetPathByBFS(int netId, vector<Pin>& path) const {
+    const Net& net = _nets[netId] ;
+    const auto reportPathIssue = [this, &net](const string& message) {
+        if (_config.pathChecking) {
+            cerr << "[path-check] net " << net.name << ": " << message << "\n" ;
+        }
+    } ;
+
+    Pin sourceIndex, targetIndex ;
+    try {
+        sourceIndex = _gridIndexOf(net.source) ;
+        targetIndex = _gridIndexOf(net.target) ;
+    } catch (const runtime_error& error) {
+        reportPathIssue(error.what()) ;
+        path.clear() ;
+        return ;
+    }
+
+    const auto samePin = [](const Pin& lhs, const Pin& rhs) {
+        return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z ;
+    } ;
+    const auto keyOf = [](const Pin& pin) {
+        return to_string(pin.x) + "_" + to_string(pin.y) + "_" + to_string(pin.z) ;
+    } ;
+    const auto edgeKeyOf = [&keyOf](const Pin& lhs, const Pin& rhs) {
+        const string left = keyOf(lhs), right = keyOf(rhs) ;
+        return (left < right) ? left + "|" + right : right + "|" + left ;
+    } ;
+
+    map<string, Pin> nodeOf ;
+    map<string, vector<Pin>> adjacency ;
+    for (const auto& edge : _activeEdges[netId]) {
+        nodeOf[keyOf(edge.first)] = edge.first ;
+        nodeOf[keyOf(edge.second)] = edge.second ;
+        adjacency[keyOf(edge.first)].push_back(edge.second) ;
+        adjacency[keyOf(edge.second)].push_back(edge.first) ;
+    }
+
+    if (!nodeOf.count(keyOf(sourceIndex)) || !nodeOf.count(keyOf(targetIndex))) {
+        reportPathIssue("source or target pin is not occupied by its net") ;
+        path.clear() ;
+        return ;
+    }
+
+    set<string> componentKeys ;
+    queue<Pin> bfsQueue ;
+    bfsQueue.push(sourceIndex) ;
+    componentKeys.insert(keyOf(sourceIndex)) ;
+
+    while (!bfsQueue.empty()) {
+        const Pin current = bfsQueue.front() ;
+        bfsQueue.pop() ;
+        for (const Pin& neighbor : adjacency[keyOf(current)]) {
+            const string neighborKey = keyOf(neighbor) ;
+            if (componentKeys.count(neighborKey)) continue ;
+            componentKeys.insert(neighborKey) ;
+            bfsQueue.push(neighbor) ;
+        }
+    }
+
+    if (!componentKeys.count(keyOf(targetIndex))) {
+        reportPathIssue("source and target are not connected by decoded edges") ;
+        path.clear() ;
+        return ;
+    }
+
+    map<string, vector<Pin>> pathAdjacency ;
+    size_t componentEdgeCount = 0 ;
+    for (const auto& [key, neighbors] : adjacency) {
+        if (!componentKeys.count(key)) continue ;
+        for (const Pin& neighbor : neighbors) {
+            if (!componentKeys.count(keyOf(neighbor))) continue ;
+            pathAdjacency[key].push_back(neighbor) ;
+        }
+        componentEdgeCount += pathAdjacency[key].size() ;
+    }
+    componentEdgeCount /= 2 ;
+
+    for (const auto& [key, neighbors] : pathAdjacency) {
+        const Pin& node = nodeOf.at(key) ;
+        const bool isEndpoint = samePin(node, sourceIndex) || samePin(node, targetIndex) ;
+        const size_t degree = neighbors.size() ;
+        if (isEndpoint) {
+            if (degree != 1) {
+                reportPathIssue("net is not a valid 2-pin path at endpoint") ;
+                path.clear() ;
+                return ;
+            }
+        } else if (degree != 2) {
+            reportPathIssue("net is not a valid 2-pin path at internal node") ;
+            path.clear() ;
+            return ;
+        }
+    }
+
+    path.clear() ;
+    set<string> usedEdges ;
+    Pin previous{-1, -1, -1} ;
+    Pin current = sourceIndex ;
+    path.push_back(Pin{_xCoordinates[current.x], _yCoordinates[current.y], current.z}) ;
+
+    while (!samePin(current, targetIndex)) {
+        const auto& neighbors = pathAdjacency[keyOf(current)] ;
+        Pin next{-1, -1, -1} ;
+        int candidateCount = 0 ;
+        for (const Pin& neighbor : neighbors) {
+            const string edgeKey = edgeKeyOf(current, neighbor) ;
+            if (usedEdges.count(edgeKey)) continue ;
+            if (samePin(neighbor, previous)) continue ;
+            next = neighbor ;
+            ++candidateCount ;
+        }
+        if (candidateCount != 1) {
+            reportPathIssue("failed to generate ordered path from decoded edges") ;
+            path.clear() ;
+            return ;
+        }
+
+        usedEdges.insert(edgeKeyOf(current, next)) ;
+        previous = current ;
+        current = next ;
+        path.push_back(Pin{_xCoordinates[current.x], _yCoordinates[current.y], current.z}) ;
+    }
+
+    if (usedEdges.size() != componentEdgeCount) {
+        reportPathIssue("source-target component is not a valid ordered 2-pin path") ;
+        path.clear() ;
+    }
+}
+
+bool Router::_decodeEdgeVariable(const Variable& var, string& edgeType, int& col, int& row, int& layer, int& netId) const {
+    vector<string> parts ;
+    string part ;
+    stringstream ss(var.name) ;
+    while (getline(ss, part, '_')) parts.push_back(part) ;
+
+    if (parts.size() == 6 && parts[0] == "A" && parts[1] == "via") {
+        edgeType = "A_via" ;
+        col = stoi(parts[2]) ;
+        row = stoi(parts[3]) ;
+        layer = stoi(parts[4]) ;
+        netId = stoi(parts[5]) ;
+        return true ;
+    }
+
+    if (parts.size() == 6 && parts[0] == "A" && (parts[1] == "h" || parts[1] == "v")) {
+        edgeType = "A_" + parts[1] ;
+        col = stoi(parts[2]) ;
+        row = stoi(parts[3]) ;
+        layer = stoi(parts[4]) ;
+        netId = stoi(parts[5]) ;
+        return true ;
+    }
+
+    return false ;
+}
+
+void Router::_markGridPoint(int col, int row, int layer, int netId) {
+    if (layer < 0 || layer >= _numOfLayers || row < 0 || row >= _numOfRows || col < 0 || col >= _numOfCols) {
+        throw runtime_error("Decoded solver coordinate out of range") ;
+    }
+
+    for (const Net& net : _nets) {
+        if (!net.isPinNode(_xCoordinates[col], _yCoordinates[row], layer)) continue ;
+        if (net.id != netId) {
+            throw runtime_error("Occupied point conflicts with another net pin") ;
+        }
+    }
+
+    if (_grids[layer][row][col] != -1 && _grids[layer][row][col] != netId) {
+        throw runtime_error("Multiple nets occupy the same grid point") ;
+    }
+    _grids[layer][row][col] = netId ;
+}
+
+int Router::_calculateRoutingCost() const {
+    int totalCost = 0 ;
+
+    for (const Net& net : _nets) {
+        for (size_t index = 1; index < net.size(); ++index) {
+            const Pin& from = net[index - 1] ;
+            const Pin& to = net[index] ;
+
+            totalCost += abs(to.x - from.x) + abs(to.y - from.y) ;
+            totalCost += abs(to.z - from.z) * _viaCost ;
+        }
+    }
+
+    return totalCost ;
+}
+
+void Router::_writeEdgeFile(const string& filename) const {
+    ofstream edgeFile(filename) ;
+    if (!edgeFile.is_open()) {
+        throw runtime_error("Failed to open " + filename) ;
+    }
+
+    edgeFile << "x_coors " << _xCoordinates.size() << "\n" ;
+    for (size_t index = 0; index < _xCoordinates.size(); ++index) {
+        if (index) edgeFile << " " ;
+        edgeFile << _xCoordinates[index] ;
+    }
+    edgeFile << "\n" ;
+
+    edgeFile << "y_coors " << _yCoordinates.size() << "\n" ;
+    for (size_t index = 0; index < _yCoordinates.size(); ++index) {
+        if (index) edgeFile << " " ;
+        edgeFile << _yCoordinates[index] ;
+    }
+    edgeFile << "\n\n" ;
+
+    edgeFile << _numOfCols << " " << _numOfRows << " " << _numOfLayers << "\n" ;
+
+    auto formatPoint = [](const Pin& point) {
+        return to_string(point.x) + "," + to_string(point.y) + "," + to_string(point.z) ;
+    } ;
+
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const string& netName = _nets[netId].name ;
+        for (const auto& edge : _activeEdges[netId]) {
+            edgeFile << netName << " " << formatPoint(edge.first) << " " << formatPoint(edge.second) << "\n" ;
+        }
+    }
+}
+
+void Router::_writeVariableIDFile(const string& filename) const {
+    ofstream idFile(filename) ;
+    if (!idFile.is_open()) {
+        throw runtime_error("Failed to open " + filename) ;
+    }
+
+    for (const auto& [id, var] : _ID2Var) {
+        idFile << id << " " << var.name << "\n" ;
+    }
+}
+
+void Router::_createSoftClauses(vector<Clause>& clauses) {
+    clauses.clear() ;
+    _wireLengthCostClauses(clauses) ;
+    _viaCostClauses(clauses) ;
+    // _bendCostClauses(clauses) ;
+    // _bboxPenaltyClauses(clauses) ;
+}
+
+void Router::_wireLengthCostClauses(vector<Clause>& clauses) {
+    for(auto& netVariable : _netVariables){
+        auto& varHorizontal = netVariable.varHorizontal ; 
+        auto& varVertical = netVariable.varVertical ; 
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col + 1 < _numOfCols; ++col) {
+                    clauses.push_back(Clause{
+                        _xCoordinates[col + 1] - _xCoordinates[col], {Variable{varHorizontal[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row + 1 < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    clauses.push_back(Clause{
+                        _yCoordinates[row + 1] - _yCoordinates[row], {Variable{varVertical[layer][row][col].name, true}}
+                    }) ;
                 }
             }
         }
     }
-    if (simplifyVertical) {
-        for (std::size_t layer = 0; layer < layerCount; ++layer) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                if (xAxisHasPinOnLayer[layer][col]) {
-                    for (std::size_t row = 0; row + 1U < rowCount; ++row) {
-                        this->_verEdgeAvailable[layer][row][col] = 0;
-                    }
+}
+
+void Router::_viaCostClauses(vector<Clause>& clauses) {
+    for(auto& netVariable : _netVariables){
+        auto& varVia = netVariable.varVia ; 
+
+        for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    clauses.push_back(Clause{
+                        _viaCost, {Variable{varVia[layer][row][col].name, true}}
+                    }) ;
                 }
             }
         }
     }
+}
 
-    const auto preserveHorizontalWindow = [&](std::size_t layer, std::size_t row, std::size_t col) {
-        for (int offset = 0; offset < pinWindowK; ++offset) {
-            const long long rightCol = static_cast<long long>(col) + offset;
-            if (rightCol >= 0 && rightCol + 1LL < static_cast<long long>(colCount)) {
-                this->_horEdgeAvailable[layer][row][static_cast<std::size_t>(rightCol)] = 1;
-            }
-            const long long leftCol = static_cast<long long>(col) - 1LL - offset;
-            if (leftCol >= 0 && leftCol + 1LL < static_cast<long long>(colCount)) {
-                this->_horEdgeAvailable[layer][row][static_cast<std::size_t>(leftCol)] = 1;
-            }
-        }
-    };
-    const auto preserveVerticalWindow = [&](std::size_t layer, std::size_t row, std::size_t col) {
-        for (int offset = 0; offset < pinWindowK; ++offset) {
-            const long long upperRow = static_cast<long long>(row) + offset;
-            if (upperRow >= 0 && upperRow + 1LL < static_cast<long long>(rowCount)) {
-                this->_verEdgeAvailable[layer][static_cast<std::size_t>(upperRow)][col] = 1;
-            }
-            const long long lowerRow = static_cast<long long>(row) - 1LL - offset;
-            if (lowerRow >= 0 && lowerRow + 1LL < static_cast<long long>(rowCount)) {
-                this->_verEdgeAvailable[layer][static_cast<std::size_t>(lowerRow)][col] = 1;
-            }
-        }
-    };
-    const auto preservePinIncidentEdges = [&](std::size_t layer, std::size_t row, std::size_t col) {
-        if (col + 1U < colCount) {
-            this->_horEdgeAvailable[layer][row][col] = 1;
-        }
-        if (col > 0U) {
-            this->_horEdgeAvailable[layer][row][col - 1U] = 1;
-        }
-        if (row + 1U < rowCount) {
-            this->_verEdgeAvailable[layer][row][col] = 1;
-        }
-        if (row > 0U) {
-            this->_verEdgeAvailable[layer][row - 1U][col] = 1;
-        }
-        if (layer + 1U < layerCount) {
-            this->_viaEdgeAvailable[layer][row][col] = 1;
-        }
-        if (layer > 0U) {
-            this->_viaEdgeAvailable[layer - 1U][row][col] = 1;
-        }
-    };
+void Router::_bendCostClauses(vector<Clause>& clauses) {
+    const auto edgeTypeOf = [](const Variable& var) {
+        if (var.name.rfind("A_h_", 0) == 0) return string("A_h") ;
+        if (var.name.rfind("A_v_", 0) == 0) return string("A_v") ;
+        if (var.name.rfind("A_via_", 0) == 0) return string() ;
+        return string() ;
+    } ;
+    const auto edgeLengthOf = [this](const Variable& var) {
+        string edgeType ;
+        int col = 0, row = 0, layer = 0, netId = 0 ;
+        if (!_decodeEdgeVariable(var, edgeType, col, row, layer, netId)) return 0 ;
 
-    if (simplifyHorizontal || simplifyVertical) {
-        for (std::size_t net = 0; net < netCount; ++net) {
-            const Pin pins[2] = {this->_nets[net].source, this->_nets[net].target};
-            for (const Pin& pin : pins) {
-                const std::map<int, std::size_t>::const_iterator xIter = this->_xIndexByCoor.find(pin.x);
-                const std::map<int, std::size_t>::const_iterator yIter = this->_yIndexByCoor.find(pin.y);
-                if (xIter == this->_xIndexByCoor.end() || yIter == this->_yIndexByCoor.end() ||
-                    pin.layer < 0 || static_cast<std::size_t>(pin.layer) >= layerCount) {
-                    continue;
-                }
-                const std::size_t layer = static_cast<std::size_t>(pin.layer);
-                const std::size_t col = xIter->second;
-                const std::size_t row = yIter->second;
-                if (simplifyHorizontal) {
-                    preserveHorizontalWindow(layer, row, col);
-                }
-                if (simplifyVertical) {
-                    preserveVerticalWindow(layer, row, col);
-                }
-                preservePinIncidentEdges(layer, row, col);
-            }
-        }
-    }
+        if (edgeType == "A_h") return _xCoordinates[col + 1] - _xCoordinates[col] ;
+        if (edgeType == "A_v") return _yCoordinates[row + 1] - _yCoordinates[row] ;
+        return 0 ;
+    } ;
 
-    std::vector<std::vector<char>> netLayerAllowed(
-        netCount,
-        std::vector<char>(layerCount, 1));
-    for (std::map<std::size_t, std::vector<int>>::const_iterator iter =
-             this->_parameters.allowedLayersByNet.begin();
-         iter != this->_parameters.allowedLayersByNet.end();
-         ++iter) {
-        if (iter->first >= netCount) {
-            continue;
-        }
-        std::fill(netLayerAllowed[iter->first].begin(),
-                  netLayerAllowed[iter->first].end(),
-                  0);
-        for (std::size_t layerIndex = 0; layerIndex < iter->second.size(); ++layerIndex) {
-            const int layer = iter->second[layerIndex];
-            if (layer >= 0 && static_cast<std::size_t>(layer) < layerCount) {
-                netLayerAllowed[iter->first][static_cast<std::size_t>(layer)] = 1;
-            }
-        }
-    }
-    const auto viaAllowedForNet = [&netLayerAllowed](std::size_t net, std::size_t layer) {
-        return netLayerAllowed[net][layer] && netLayerAllowed[net][layer + 1U];
-    };
-    const auto pinEscapeViaAllowed = [&](std::size_t net,
-                                         std::size_t viaLayer,
-                                         std::size_t row,
-                                         std::size_t col) {
-        if (net >= netCount || viaLayer + 1U >= layerCount) {
-            return false;
-        }
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const NetVariables& netVariable = _netVariables[netId] ;
 
-        const Pin pins[2] = {this->_nets[net].source, this->_nets[net].target};
-        for (const Pin& pin : pins) {
-            const std::map<int, std::size_t>::const_iterator xIter = this->_xIndexByCoor.find(pin.x);
-            const std::map<int, std::size_t>::const_iterator yIter = this->_yIndexByCoor.find(pin.y);
-            if (xIter == this->_xIndexByCoor.end() || yIter == this->_yIndexByCoor.end() ||
-                xIter->second != col || yIter->second != row ||
-                pin.layer < 0 || static_cast<std::size_t>(pin.layer) >= layerCount) {
-                continue;
-            }
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    const vector<Variable> edges = netVariable.incidentEdges(col, row, layer, _numOfCols, _numOfRows, _numOfLayers) ;
+                    for (size_t i = 0; i < edges.size(); ++i) {
+                        const string lhsType = edgeTypeOf(edges[i]) ;
+                        if (lhsType.empty()) continue ;
 
-            const std::size_t pinLayer = static_cast<std::size_t>(pin.layer);
-            if (netLayerAllowed[net][pinLayer]) {
-                continue;
-            }
+                        for (size_t j = i + 1; j < edges.size(); ++j) {
+                            const string rhsType = edgeTypeOf(edges[j]) ;
+                            if (rhsType.empty() || lhsType == rhsType) continue ;
 
-            for (std::size_t allowedLayer = 0; allowedLayer < layerCount; ++allowedLayer) {
-                if (!netLayerAllowed[net][allowedLayer]) {
-                    continue;
-                }
-                const std::size_t lowerLayer = std::min(pinLayer, allowedLayer);
-                const std::size_t upperLayer = std::max(pinLayer, allowedLayer);
-                if (viaLayer >= lowerLayer && viaLayer + 1U <= upperLayer) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-    const auto viaUsableForNet = [&](std::size_t net,
-                                     std::size_t layer,
-                                     std::size_t row,
-                                     std::size_t col) {
-        return viaAllowedForNet(net, layer) || pinEscapeViaAllowed(net, layer, row, col);
-    };
-
-    std::size_t forcedFalseEdgeClauseCount = 0U;
-    const auto forbidUnavailableEdgeVars = [&](const GridVarIdTable& edgeIds,
-                                               const EdgeAvailabilityGrid& availability,
-                                               std::size_t validLayerCount,
-                                               std::size_t validRowCount,
-                                               std::size_t validColCount) {
-        for (std::size_t layer = 0; layer < validLayerCount; ++layer) {
-            for (std::size_t row = 0; row < validRowCount; ++row) {
-                for (std::size_t col = 0; col < validColCount; ++col) {
-                    if (availability[layer][row][col]) {
-                        continue;
-                    }
-                    for (std::size_t net = 0; net < netCount; ++net) {
-                        appendHardClause(std::vector<int>{-edgeIds[layer][row][col][net]});
-                        ++forcedFalseEdgeClauseCount;
-                    }
-                }
-            }
-        }
-    };
-    forbidUnavailableEdgeVars(this->_horIds, this->_horEdgeAvailable, layerCount, rowCount, colCount - 1U);
-    forbidUnavailableEdgeVars(this->_verIds, this->_verEdgeAvailable, layerCount, rowCount - 1U, colCount);
-    forbidUnavailableEdgeVars(this->_viaIds, this->_viaEdgeAvailable, layerCount - 1U, rowCount, colCount);
-
-    std::size_t layerRestrictClauseCount = 0U;
-    std::size_t pinEscapeViaForceClauseCount = 0U;
-    for (std::size_t net = 0; net < netCount; ++net) {
-        for (std::size_t layer = 0; layer < layerCount; ++layer) {
-            if (netLayerAllowed[net][layer]) {
-                continue;
-            }
-            for (std::size_t row = 0; row < rowCount; ++row) {
-                for (std::size_t col = 0; col + 1U < colCount; ++col) {
-                    appendHardClause(std::vector<int>{-this->_horIds[layer][row][col][net]});
-                    ++layerRestrictClauseCount;
-                }
-            }
-            for (std::size_t row = 0; row + 1U < rowCount; ++row) {
-                for (std::size_t col = 0; col < colCount; ++col) {
-                    appendHardClause(std::vector<int>{-this->_verIds[layer][row][col][net]});
-                    ++layerRestrictClauseCount;
-                }
-            }
-        }
-        for (std::size_t layer = 0; layer + 1U < layerCount; ++layer) {
-            for (std::size_t row = 0; row < rowCount; ++row) {
-                for (std::size_t col = 0; col < colCount; ++col) {
-                    if (viaUsableForNet(net, layer, row, col)) {
-                        continue;
-                    }
-                    appendHardClause(std::vector<int>{-this->_viaIds[layer][row][col][net]});
-                    ++layerRestrictClauseCount;
-                }
-            }
-        }
-        for (std::size_t layer = 0; layer + 1U < layerCount; ++layer) {
-            for (std::size_t row = 0; row < rowCount; ++row) {
-                for (std::size_t col = 0; col < colCount; ++col) {
-                    if (!this->_viaEdgeAvailable[layer][row][col] ||
-                        !pinEscapeViaAllowed(net, layer, row, col)) {
-                        continue;
-                    }
-                    appendHardClause(std::vector<int>{this->_viaIds[layer][row][col][net]});
-                    ++pinEscapeViaForceClauseCount;
-                }
-            }
-        }
-    }
-    if (simplifyHorizontal || simplifyVertical) {
-        std::cout << "Simplification mode: " << simplifyMode
-                  << ", pin window k: " << pinWindowK
-                  << ", forced false edge clauses: " << forcedFalseEdgeClauseCount << "\n";
-    }
-    if (!this->_parameters.allowedLayersByNet.empty()) {
-        std::cout << "Layer restriction clauses: " << layerRestrictClauseCount << "\n";
-        std::cout << "Pin escape via force clauses: " << pinEscapeViaForceClauseCount << "\n";
-    }
-
-    // Soft constraints: minimize sum(A_h) + sum(A_v) + via_cost * sum(A_via).
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col + 1U < colCount; ++col) {
-                if (!this->_horEdgeAvailable[layer][row][col]) {
-                    continue;
-                }
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    if (!netLayerAllowed[net][layer]) {
-                        continue;
-                    }
-                    appendSoftClause(1, std::vector<int>{-this->_horIds[layer][row][col][net]});
-                }
-            }
-        }
-    }
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row + 1U < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                if (!this->_verEdgeAvailable[layer][row][col]) {
-                    continue;
-                }
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    if (!netLayerAllowed[net][layer]) {
-                        continue;
-                    }
-                    appendSoftClause(1, std::vector<int>{-this->_verIds[layer][row][col][net]});
-                }
-            }
-        }
-    }
-    for (std::size_t layer = 0; layer + 1U < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                if (!this->_viaEdgeAvailable[layer][row][col]) {
-                    continue;
-                }
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    if (!viaUsableForNet(net, layer, row, col)) {
-                        continue;
-                    }
-                    appendSoftClause(std::max(1, this->_viaCost), std::vector<int>{-this->_viaIds[layer][row][col][net]});
-                }
-            }
-        }
-    }
-
-    // Avoid short violation hard constraints with binary node encoding:
-    // A_edge(..., net) => both endpoint b strings equal net's binary code.
-    std::size_t shortEncodingClauseCount = 0U;
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col + 1U < colCount; ++col) {
-                if (!this->_horEdgeAvailable[layer][row][col]) {
-                    continue;
-                }
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    if (!netLayerAllowed[net][layer]) {
-                        continue;
-                    }
-                    const int edgeVar = this->_horIds[layer][row][col][net];
-                    for (std::size_t endpoint = 0; endpoint <= 1U; ++endpoint) {
-                        for (std::size_t bit = 0; bit < codeLength; ++bit) {
-                            const int sign =
-                                this->get_bit(static_cast<unsigned int>(bit),
-                                              static_cast<int>(net)) ? 1 : -1;
-                            const int binVar = this->_binStrIds[layer][row][col + endpoint][bit];
-                            appendHardClause(std::vector<int>{-edgeVar, sign * binVar});
-                            ++shortEncodingClauseCount;
+                            const int bendCost = edgeLengthOf(edges[i]) + edgeLengthOf(edges[j]) ;
+                            if (bendCost <= 0) continue ;
+                            clauses.push_back(Clause{
+                                bendCost,
+                                {Variable{edges[i].name, true}, Variable{edges[j].name, true}}
+                            }) ;
                         }
                     }
                 }
             }
         }
     }
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row + 1U < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                if (!this->_verEdgeAvailable[layer][row][col]) {
-                    continue;
+}
+
+void Router::_bboxPenaltyClauses(vector<Clause>& clauses) {
+    if (_config.bboxPenalty <= 0) return ;
+
+    const auto inBox = [](const Pin& point, const Pin& minPoint, const Pin& maxPoint) {
+        return minPoint.x <= point.x && point.x <= maxPoint.x &&
+               minPoint.y <= point.y && point.y <= maxPoint.y &&
+               minPoint.z <= point.z && point.z <= maxPoint.z ;
+    } ;
+
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const Net& net = _nets[netId] ;
+        const NetVariables& netVariable = _netVariables[netId] ;
+        const Pin minPoint{
+            min(net.source.x, net.target.x),
+            min(net.source.y, net.target.y),
+            min(net.source.z, net.target.z)
+        } ;
+        const Pin maxPoint{
+            max(net.source.x, net.target.x),
+            max(net.source.y, net.target.y),
+            max(net.source.z, net.target.z)
+        } ;
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col + 1 < _numOfCols; ++col) {
+                    Pin start{_xCoordinates[col], _yCoordinates[row], layer} ;
+                    Pin end{_xCoordinates[col + 1], _yCoordinates[row], layer} ;
+                    if (inBox(start, minPoint, maxPoint) && inBox(end, minPoint, maxPoint)) continue ;
+                    clauses.push_back(Clause{
+                        _config.bboxPenalty,
+                        {Variable{netVariable.varHorizontal[layer][row][col].name, true}}
+                    }) ;
                 }
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    if (!netLayerAllowed[net][layer]) {
-                        continue;
-                    }
-                    const int edgeVar = this->_verIds[layer][row][col][net];
-                    for (std::size_t endpoint = 0; endpoint <= 1U; ++endpoint) {
-                        for (std::size_t bit = 0; bit < codeLength; ++bit) {
-                            const int sign =
-                                this->get_bit(static_cast<unsigned int>(bit),
-                                              static_cast<int>(net)) ? 1 : -1;
-                            const int binVar = this->_binStrIds[layer][row + endpoint][col][bit];
-                            appendHardClause(std::vector<int>{-edgeVar, sign * binVar});
-                            ++shortEncodingClauseCount;
-                        }
-                    }
+            }
+        }
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row + 1 < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    Pin start{_xCoordinates[col], _yCoordinates[row], layer} ;
+                    Pin end{_xCoordinates[col], _yCoordinates[row + 1], layer} ;
+                    if (inBox(start, minPoint, maxPoint) && inBox(end, minPoint, maxPoint)) continue ;
+                    clauses.push_back(Clause{
+                        _config.bboxPenalty,
+                        {Variable{netVariable.varVertical[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+
+        for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    Pin start{_xCoordinates[col], _yCoordinates[row], layer} ;
+                    Pin end{_xCoordinates[col], _yCoordinates[row], layer + 1} ;
+                    if (inBox(start, minPoint, maxPoint) && inBox(end, minPoint, maxPoint)) continue ;
+                    clauses.push_back(Clause{
+                        _config.bboxPenalty,
+                        {Variable{netVariable.varVia[layer][row][col].name, true}}
+                    }) ;
                 }
             }
         }
     }
-    for (std::size_t layer = 0; layer + 1U < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                if (!this->_viaEdgeAvailable[layer][row][col]) {
-                    continue;
-                }
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    if (!viaUsableForNet(net, layer, row, col)) {
-                        continue;
+}
+
+void Router::_createHardClauses(vector<Clause>& clauses) {
+    clauses.clear() ;
+
+    vector<Clause> occupyClauses, connectivityClauses, pinNodeClauses, nonPinViaClauses, netBoundingBoxClauses, sparseGridClauses, detourClauses, viaCountClauses ;
+    _occupyConstraint(_config, occupyClauses) ;
+    _connectivityConstraint(_config, connectivityClauses) ;
+    _pinNodeContraint(pinNodeClauses) ;
+    _netBoundingBoxConstraint(
+        netBoundingBoxClauses,
+        _config.bboxExpandRadiusX,
+        _config.bboxExpandRadiusY
+    ) ;
+    
+    _sparseGridConstraint(
+        sparseGridClauses,
+        _config.routingTrackStrideX,
+        _config.routingTrackStrideY
+    ) ;
+
+    if(_config.viaCountConstraint) _viaCountConstraint(viaCountClauses) ;
+    if(_config.detourConstraint) _detourConstraint(detourClauses) ;
+    
+
+    clauses.insert(clauses.end(), occupyClauses.begin(), occupyClauses.end()) ;
+    clauses.insert(clauses.end(), connectivityClauses.begin(), connectivityClauses.end()) ;
+    clauses.insert(clauses.end(), pinNodeClauses.begin(), pinNodeClauses.end()) ;
+    clauses.insert(clauses.end(), nonPinViaClauses.begin(), nonPinViaClauses.end()) ;
+    clauses.insert(clauses.end(), netBoundingBoxClauses.begin(), netBoundingBoxClauses.end()) ;
+    clauses.insert(clauses.end(), sparseGridClauses.begin(), sparseGridClauses.end()) ;
+    clauses.insert(clauses.end(), detourClauses.begin(), detourClauses.end()) ;
+    clauses.insert(clauses.end(), viaCountClauses.begin(), viaCountClauses.end()) ;
+}
+
+void Router::_occupyConstraint(const Configuration& config, vector<Clause>& clauses) {
+    clauses.clear() ;
+
+    if (config.encodeType == "Binary") {
+        auto addBitImplication = [this, &clauses](const Variable& edgeVar, int x, int y, int z, const vector<bool>& binStr) {
+            for (int bit = 0; bit < _codeLength; ++bit) {
+                clauses.push_back(Clause{
+                    _hardWeight,
+                    {
+                        Variable{edgeVar.name, true},
+                        Variable{_binVariable[z][y][x][bit].name, !binStr[bit]}
                     }
-                    const int edgeVar = this->_viaIds[layer][row][col][net];
-                    for (std::size_t endpoint = 0; endpoint <= 1U; ++endpoint) {
-                        for (std::size_t bit = 0; bit < codeLength; ++bit) {
-                            const int sign =
-                                this->get_bit(static_cast<unsigned int>(bit),
-                                              static_cast<int>(net)) ? 1 : -1;
-                            const int binVar = this->_binStrIds[layer + endpoint][row][col][bit];
-                            appendHardClause(std::vector<int>{-edgeVar, sign * binVar});
-                            ++shortEncodingClauseCount;
-                        }
+                }) ;
+            }
+        } ;
+
+        for (const NetVariables& netVariable : _netVariables) {
+            const vector<bool>& binStr = netVariable.binStr ;
+
+            for (int z = 0; z < _numOfLayers; ++z) {
+                for (int y = 0; y < _numOfRows; ++y) {
+                    for (int x = 0; x + 1 < _numOfCols; ++x) {
+                        const Variable& edgeVar = netVariable.varHorizontal[z][y][x] ;
+                        addBitImplication(edgeVar, x, y, z, binStr) ;
+                        addBitImplication(edgeVar, x + 1, y, z, binStr) ;
+                    }
+                }
+            }
+
+            for (int z = 0; z < _numOfLayers; ++z) {
+                for (int y = 0; y + 1 < _numOfRows; ++y) {
+                    for (int x = 0; x < _numOfCols; ++x) {
+                        const Variable& edgeVar = netVariable.varVertical[z][y][x] ;
+                        addBitImplication(edgeVar, x, y, z, binStr) ;
+                        addBitImplication(edgeVar, x, y + 1, z, binStr) ;
+                    }
+                }
+            }
+
+            for (int z = 0; z + 1 < _numOfLayers; ++z) {
+                for (int y = 0; y < _numOfRows; ++y) {
+                    for (int x = 0; x < _numOfCols; ++x) {
+                        const Variable& edgeVar = netVariable.varVia[z][y][x] ;
+                        addBitImplication(edgeVar, x, y, z, binStr) ;
+                        addBitImplication(edgeVar, x, y, z + 1, binStr) ;
                     }
                 }
             }
         }
-    }
-    std::cout << "Avoid short encoding clauses: " << shortEncodingClauseCount << "\n";
 
-    const auto collectIncidentEdgeVars = [&](std::size_t layer,
-                                             std::size_t row,
-                                             std::size_t col,
-                                             std::size_t net) {
-        std::vector<int> edgeVars;
-        if (row + 1U < rowCount &&
-            netLayerAllowed[net][layer] &&
-            this->_verEdgeAvailable[layer][row][col]) {
-            edgeVars.push_back(this->_verIds[layer][row][col][net]);
-        }
-        if (row > 0U &&
-            netLayerAllowed[net][layer] &&
-            this->_verEdgeAvailable[layer][row - 1U][col]) {
-            edgeVars.push_back(this->_verIds[layer][row - 1U][col][net]);
-        }
-        if (col + 1U < colCount &&
-            netLayerAllowed[net][layer] &&
-            this->_horEdgeAvailable[layer][row][col]) {
-            edgeVars.push_back(this->_horIds[layer][row][col][net]);
-        }
-        if (col > 0U &&
-            netLayerAllowed[net][layer] &&
-            this->_horEdgeAvailable[layer][row][col - 1U]) {
-            edgeVars.push_back(this->_horIds[layer][row][col - 1U][net]);
-        }
-        if (layer + 1U < layerCount &&
-            viaUsableForNet(net, layer, row, col) &&
-            this->_viaEdgeAvailable[layer][row][col]) {
-            edgeVars.push_back(this->_viaIds[layer][row][col][net]);
-        }
-        if (layer > 0U &&
-            viaUsableForNet(net, layer - 1U, row, col) &&
-            this->_viaEdgeAvailable[layer - 1U][row][col]) {
-            edgeVars.push_back(this->_viaIds[layer - 1U][row][col][net]);
-        }
-        return edgeVars;
-    };
+    }else if (config.encodeType == "XOR") {
 
-    const auto pinMatchesNode = [&](const Pin& pin,
-                                    std::size_t layer,
-                                    std::size_t row,
-                                    std::size_t col) {
-        if (pin.layer < 0 || static_cast<std::size_t>(pin.layer) != layer) {
-            return false;
-        }
+        set<pair<string, string>> usedPairs ;
+        auto addMutex = [this, &clauses, &usedPairs](const Variable& lhs, const Variable& rhs) {
+            string first = lhs.name ;
+            string second = rhs.name ;
+            if (first == second) return ;
+            if (first > second) swap(first, second) ;
+            if (!usedPairs.insert({first, second}).second) return ;
 
-        const std::map<int, std::size_t>::const_iterator xIter = this->_xIndexByCoor.find(pin.x);
-        const std::map<int, std::size_t>::const_iterator yIter = this->_yIndexByCoor.find(pin.y);
-        return xIter != this->_xIndexByCoor.end() &&
-               yIter != this->_yIndexByCoor.end() &&
-               xIter->second == col &&
-               yIter->second == row;
-    };
+            clauses.push_back(Clause{
+                _hardWeight,
+                {Variable{lhs.name, true}, Variable{rhs.name, true}}
+            }) ;
+        } ;
 
-    // Connectivity Constraints.
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t net = 0; net < netCount; ++net) {
-                    const std::vector<int> incidentEdgeVars = collectIncidentEdgeVars(layer, row, col, net);
-                    const bool isPinNode = pinMatchesNode(this->_nets[net].source, layer, row, col) ||
-                                           pinMatchesNode(this->_nets[net].target, layer, row, col);
-                   
-                    if (isPinNode) {
-                        // Pin node: exactly one adjacent edge among A_v/A_h/A_via may be selected.
-                        appendHardClause(incidentEdgeVars);
-                        for (std::size_t edgeIndex = 0; edgeIndex < incidentEdgeVars.size(); ++edgeIndex) {
-                            for (std::size_t otherIndex = edgeIndex + 1U; otherIndex < incidentEdgeVars.size();  ++otherIndex) {
-                                appendHardClause(std::vector<int>{
-                                    -incidentEdgeVars[edgeIndex],
-                                    -incidentEdgeVars[otherIndex]});
-                            }
-                        }
-                    } else {
-                        // Non-pin node: selected incident edges must have degree 0 or 2.
-                        for (std::size_t edgeIndex = 0; edgeIndex < incidentEdgeVars.size(); ++edgeIndex) {
-                            std::vector<int> atLeastOneOther;
-                            atLeastOneOther.push_back(-incidentEdgeVars[edgeIndex]);
-                            for (std::size_t otherIndex = 0; otherIndex < incidentEdgeVars.size(); ++otherIndex) {
-                                if (otherIndex != edgeIndex) {
-                                    atLeastOneOther.push_back(incidentEdgeVars[otherIndex]);
+        for (int z = 0; z < _numOfLayers; ++z) {
+            for (int y = 0; y < _numOfRows; ++y) {
+                for (int x = 0; x < _numOfCols; ++x) {
+                    for (int lhsNet = 0; lhsNet < _numOfNets; ++lhsNet) {
+                        const vector<Variable> lhsEdges = _netVariables[lhsNet].incidentEdges(x, y, z, _numOfCols, _numOfRows, _numOfLayers) ;
+                        for (int rhsNet = lhsNet + 1; rhsNet < _numOfNets; ++rhsNet) {
+                            const vector<Variable> rhsEdges = _netVariables[rhsNet].incidentEdges(x, y, z, _numOfCols, _numOfRows, _numOfLayers) ;
+                            for (const Variable& lhsEdge : lhsEdges) {
+                                for (const Variable& rhsEdge : rhsEdges) {
+                                    addMutex(lhsEdge, rhsEdge) ;
                                 }
                             }
-                            appendHardClause(atLeastOneOther);
+                        }
+                    }
+                }
+            }
+        }
+    }else{
+        throw runtime_error("Invalid encodeType: " + config.encodeType) ;
+    }
+}
 
-                            for (std::size_t firstOtherIndex = edgeIndex + 1U;
-                                    firstOtherIndex < incidentEdgeVars.size();
-                                    ++firstOtherIndex) {
-                                for (std::size_t secondOtherIndex = firstOtherIndex + 1U;
-                                        secondOtherIndex < incidentEdgeVars.size();
-                                        ++secondOtherIndex) {
-                                    appendHardClause(std::vector<int>{
-                                        -incidentEdgeVars[edgeIndex],
-                                        -incidentEdgeVars[firstOtherIndex],
-                                        -incidentEdgeVars[secondOtherIndex]});
-                                }
+void Router::_connectivityConstraint(const Configuration& config, vector<Clause>& clauses) {
+    clauses.clear() ;
+
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const Net& net = _nets[netId] ;
+        const NetVariables& netVariable = _netVariables[netId] ;
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    if (net.isPinNode(_xCoordinates[col], _yCoordinates[row], layer)) continue ;
+
+                    const vector<Variable> edges = netVariable.incidentEdges(col, row, layer, _numOfCols, _numOfRows, _numOfLayers) ;
+                    if (edges.empty()) continue ;
+
+                    if (edges.size() == 1) {
+                        clauses.push_back(Clause{
+                            _hardWeight,
+                            {Variable{edges[0].name, true}}
+                        }) ;
+                        continue ;
+                    }
+
+                    for (size_t i = 0; i < edges.size(); ++i) {
+                        Clause clause{_hardWeight, {Variable{edges[i].name, true}}} ;
+                        for (size_t j = 0; j < edges.size(); ++j) {
+                            if (i == j) continue ;
+                            clause.summationTerms.push_back(edges[j]) ;
+                        }
+                        clauses.push_back(clause) ;
+                    }
+
+                    for (size_t i = 0; i < edges.size(); ++i) {
+                        for (size_t j = i + 1; j < edges.size(); ++j) {
+                            for (size_t k = j + 1; k < edges.size(); ++k) {
+                                clauses.push_back(Clause{
+                                    _hardWeight,
+                                    {
+                                        Variable{edges[i].name, true},
+                                        Variable{edges[j].name, true},
+                                        Variable{edges[k].name, true}
+                                    }
+                                }) ;
                             }
                         }
                     }
@@ -1445,541 +902,606 @@ void Router::generateClauses(std::ofstream& outputFile) {
             }
         }
     }
-
-    const long long hardWeight = std::max(1, this->_viaCost) + 1LL;
-    std::ofstream readableClauseFile("clause.opb");
-    if (!readableClauseFile.is_open()) {
-        throw std::runtime_error("Failed to open readable clause file");
-    }
-    std::ofstream mapFile("clause.map");
-    if (!mapFile.is_open()) {
-        throw std::runtime_error("Failed to open clause map file");
-    }
-    for (std::size_t varId = 1; varId < varNames.size(); ++varId) {
-        mapFile << varId << ' ' << varNames[varId] << '\n';
-    }
-    mapFile.close();
-
-    outputFile << "p wcnf " << this->_maxSatVarCount << ' '
-               << softClauses.size() + hardClauses.size() << ' ' << hardWeight << '\n';
-    readableClauseFile << "p wcnf " << this->_maxSatVarCount << ' '
-                       << softClauses.size() + hardClauses.size() << ' ' << hardWeight << '\n';
-    for (std::size_t index = 0; index < softClauses.size(); ++index) {
-        outputFile << softClauses[index] << '\n';
-        readableClauseFile << readableSoftClauses[index] << '\n';
-    }
-    for (std::size_t clauseIndex = 0; clauseIndex < hardClauses.size(); ++clauseIndex) {
-        outputFile << hardWeight;
-        readableClauseFile << hardWeight;
-        for (std::size_t literalIndex = 0; literalIndex < hardClauses[clauseIndex].size(); ++literalIndex) {
-            const int literal = hardClauses[clauseIndex][literalIndex];
-            const int varId = std::abs(literal);
-            outputFile << ' ' << literal;
-            readableClauseFile << ' ';
-            if (literal < 0) {
-                readableClauseFile << '-';
-            }
-            if (varId > 0 && static_cast<std::size_t>(varId) < varNames.size()) {
-                readableClauseFile << varNames[static_cast<std::size_t>(varId)];
-            } else {
-                readableClauseFile << varId;
-            }
-        }
-        outputFile << " 0\n";
-        readableClauseFile << " 0\n";
-    }
-    readableClauseFile.close();
 }
 
-std::string Router::getSysCommand(int iteration) {
-    (void)iteration;
-    const auto quote = [](const std::string& value) {
-        std::string result = "'";
-        for (char ch : value) result += ch == '\'' ? "'\\''" : std::string(1, ch);
-        return result + "'";
-    };
-    const char* solver = std::getenv("MCELL_SOLVER");
-    const char* solverOutput = std::getenv("MCELL_SOLVER_OUTPUT");
-    const std::string solverPath = solver && *solver ? solver : "./external/open-wbo";
-    const std::string outputPath = solverOutput && *solverOutput ? solverOutput : "sat_result.txt";
-    return "timeout 10s " + quote(solverPath) + " -algorithm=1 clause.sat > " + quote(outputPath);
-}
-// 67000 71000 73000 75000 77000 82000 84000 86000 89000 93000 95000 97000 100000 104000 107000 110000 114000 120000 123000 129000 133000 
-// Y axis:
-// 450000 455000 458000 461000 464000 466500 469000 471500 474000 477000 479000 483000 486000 488000 490000 492000 494000 499000 501000 505000 
-bool Router::readSolverResult(std::ifstream& inputFile, int iteration) {
-    (void)iteration;
-    if (this->_maxSatVarCount <= 0 ||
-        this->_horIds.empty() ||
-        this->_verIds.empty() ||
-        this->_viaIds.empty()) {
-        return false;
-    }
+void Router::_pinNodeContraint(vector<Clause>& clauses) {
+    clauses.clear() ;
 
-    std::string line;
-    std::string status;
-    std::vector<char> assignment(static_cast<std::size_t>(this->_maxSatVarCount) + 1U, 0);
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const Net& net = _nets[netId] ;
+        const NetVariables& netVariable = _netVariables[netId] ;
 
-    while (std::getline(inputFile, line)) {
-        if (line.empty()) {
-            continue;
-        }
-
-        std::istringstream stream(line);
-        char lineType = '\0';
-        stream >> lineType;
-
-        if (lineType == 's') {
-            std::getline(stream, status);
-            if (!status.empty() && status[0] == ' ') {
-                status.erase(status.begin());
+        for (const Pin& pin : {net.source, net.target}) {
+            auto xIt = find(_xCoordinates.begin(), _xCoordinates.end(), pin.x) ;
+            auto yIt = find(_yCoordinates.begin(), _yCoordinates.end(), pin.y) ;
+            if (xIt == _xCoordinates.end() || yIt == _yCoordinates.end()) {
+                throw runtime_error("Pin coordinate not found in routing grid") ;
             }
-        } else if (lineType == 'v') {
-            int literal = 0;
-            while (stream >> literal) {
-                if (literal == 0) {
-                    break;
-                }
-                const int varId = std::abs(literal);
-                if (varId > 0 && varId <= this->_maxSatVarCount) {
-                    assignment[static_cast<std::size_t>(varId)] = literal > 0 ? 1 : 0;
+            const int col = static_cast<int>(xIt - _xCoordinates.begin()) ;
+            const int row = static_cast<int>(yIt - _yCoordinates.begin()) ;
+            const int layer = pin.z ;
+            const vector<Variable> edges = netVariable.incidentEdges(col, row, layer, _numOfCols, _numOfRows, _numOfLayers) ;
+            if (edges.empty()) throw runtime_error("Pin node has no incident edge") ;
+
+            clauses.push_back(Clause{_hardWeight, edges}) ;
+
+            for (size_t i = 0; i < edges.size(); ++i) {
+                for (size_t j = i + 1; j < edges.size(); ++j) {
+                    clauses.push_back(Clause{_hardWeight, {Variable{edges[i].name, true}, Variable{edges[j].name, true}}}) ;
                 }
             }
         }
     }
-
-    if (status != "OPTIMUM FOUND" && status != "SATISFIABLE") {
-        return false;
-    }
-
-    this->clear_occupancy_grids();
-
-    const std::size_t netCount = this->_nets.size();
-    const std::size_t layerCount = static_cast<std::size_t>(this->_maxLayer);
-    const std::size_t rowCount = this->_yCoors.size();
-    const std::size_t colCount = this->_xCoors.size();
-
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                int decodedNet = 0;
-                for (std::size_t bit = 0; bit < static_cast<std::size_t>(this->_codeLength); ++bit) {
-                    const int varId = this->_binStrIds[layer][row][col][bit];
-                    if (assignment[static_cast<std::size_t>(varId)]) {
-                        decodedNet |= (1 << bit);
-                    }
-                }
-                this->_binEncodedNet[layer][col][row] =
-                    decodedNet >= 0 && static_cast<std::size_t>(decodedNet) < netCount
-                        ? decodedNet
-                        : EMPTY_NET;
-            }
-        }
-    }
-
-    std::vector<std::vector<char>> selectedNodes(
-        netCount,
-        std::vector<char>(this->_graphNodes.size(), 0));
-    std::vector<std::vector<char>> selectedEdges(
-        netCount,
-        std::vector<char>(this->_graphEdges.size(), 0));
-
-    const auto markSelectedEdge = [&](std::size_t netId, std::size_t fromNode, std::size_t toNode) {
-        std::size_t edgeId = 0;
-        if (!this->find_graph_edge_id(fromNode, toNode, edgeId)) {
-            return false;
-        }
-
-        selectedEdges[netId][edgeId] = 1;
-        selectedNodes[netId][fromNode] = 1;
-        selectedNodes[netId][toNode] = 1;
-
-        if (!this->mark_node_occupancy(netId, fromNode)) {
-            return false;
-        }
-        if (!this->mark_node_occupancy(netId, toNode)) {
-            return false;
-        }
-        if (!this->mark_edge_occupancy(netId, edgeId)) {
-            return false;
-        }
-        return true;
-    };
-
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col + 1U < colCount; ++col) {
-                for (std::size_t netId = 0; netId < netCount; ++netId) {
-                    const int varId = this->_horIds[layer][row][col][netId];
-                    if (assignment[static_cast<std::size_t>(varId)] &&
-                        !markSelectedEdge(netId,
-                                          this->get_node_id(layer, col, row),
-                                          this->get_node_id(layer, col + 1U, row))) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    for (std::size_t layer = 0; layer < layerCount; ++layer) {
-        for (std::size_t row = 0; row + 1U < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t netId = 0; netId < netCount; ++netId) {
-                    const int varId = this->_verIds[layer][row][col][netId];
-                    if (assignment[static_cast<std::size_t>(varId)] &&
-                        !markSelectedEdge(netId,
-                                          this->get_node_id(layer, col, row),
-                                          this->get_node_id(layer, col, row + 1U))) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    for (std::size_t layer = 0; layer + 1U < layerCount; ++layer) {
-        for (std::size_t row = 0; row < rowCount; ++row) {
-            for (std::size_t col = 0; col < colCount; ++col) {
-                for (std::size_t netId = 0; netId < netCount; ++netId) {
-                    const int varId = this->_viaIds[layer][row][col][netId];
-                    if (assignment[static_cast<std::size_t>(varId)] &&
-                        !markSelectedEdge(netId,
-                                          this->get_node_id(layer, col, row),
-                                          this->get_node_id(layer + 1U, col, row))) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    std::vector<std::vector<Pin>> routingPaths(netCount);
-    bool allAccepted = true;
-    for (std::size_t netId = 0; netId < netCount; ++netId) {
-        if (!this->selected_edges_satisfy_accept_condition(netId,
-                                                           selectedEdges[netId],
-                                                           selectedNodes[netId],
-                                                           routingPaths[netId])) {
-            routingPaths[netId].clear();
-            const std::vector<Pin> previewPath = this->build_preview_path(this->_nets[netId]);
-            std::cout << "Fallback preview path for " << this->_nets[netId].name << ":\n";
-            for (std::size_t pointIndex = 0; pointIndex < previewPath.size(); ++pointIndex) {
-                std::cout << previewPath[pointIndex].x << ' '
-                          << previewPath[pointIndex].y << ' '
-                          << previewPath[pointIndex].layer << '\n';
-            }
-            allAccepted = false;
-        }
-    }
-
-    this->_routingPaths = routingPaths;
-    return allAccepted;
 }
 
-bool Router::validateAndReportRouting() const {
-    long long totalWireLength = 0;
-    int totalViaCount = 0;
-    bool allConnected = true;
-    std::vector<std::string> failedNets;
+void Router::_nonPinViaConstraint(vector<Clause>& clauses) {
+    clauses.clear() ;
 
-    std::cout << "Routing validation:\n";
-    for (std::size_t netId = 0; netId < this->_nets.size(); ++netId) {
-        bool connected = false;
-        long long wireLength = 0;
-        int viaCount = 0;
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const Net& net = _nets[netId] ;
+        const NetVariables& netVariable = _netVariables[netId] ;
 
-        if (netId < this->_routingPaths.size() && !this->_routingPaths[netId].empty()) {
-            const std::vector<Pin>& path = this->_routingPaths[netId];
-            const Pin& source = this->_nets[netId].source;
-            const Pin& target = this->_nets[netId].target;
+        for (int row = 0; row < _numOfRows; ++row) {
+            for (int col = 0; col < _numOfCols; ++col) {
+                const int x = _xCoordinates[col] ;
+                const int y = _yCoordinates[row] ;
+                const bool containsPin =
+                    (net.source.x == x && net.source.y == y) ||
+                    (net.target.x == x && net.target.y == y) ;
+                if (containsPin) continue ;
 
-            connected = path.front().x == source.x &&
-                        path.front().y == source.y &&
-                        path.front().layer == source.layer &&
-                        path.back().x == target.x &&
-                        path.back().y == target.y &&
-                        path.back().layer == target.layer;
-
-            for (std::size_t pointIndex = 1U; connected && pointIndex < path.size(); ++pointIndex) {
-                const Pin& previous = path[pointIndex - 1U];
-                const Pin& current = path[pointIndex];
-                const std::map<int, std::size_t>::const_iterator prevX = this->_xIndexByCoor.find(previous.x);
-                const std::map<int, std::size_t>::const_iterator prevY = this->_yIndexByCoor.find(previous.y);
-                const std::map<int, std::size_t>::const_iterator currX = this->_xIndexByCoor.find(current.x);
-                const std::map<int, std::size_t>::const_iterator currY = this->_yIndexByCoor.find(current.y);
-                if (prevX == this->_xIndexByCoor.end() ||
-                    prevY == this->_yIndexByCoor.end() ||
-                    currX == this->_xIndexByCoor.end() ||
-                    currY == this->_yIndexByCoor.end() ||
-                    previous.layer < 0 ||
-                    current.layer < 0 ||
-                    previous.layer >= this->_maxLayer ||
-                    current.layer >= this->_maxLayer) {
-                    connected = false;
-                    break;
-                }
-
-                std::size_t edgeId = 0;
-                connected = this->find_graph_edge_id(
-                    this->get_node_id(static_cast<std::size_t>(previous.layer), prevX->second, prevY->second),
-                    this->get_node_id(static_cast<std::size_t>(current.layer), currX->second, currY->second),
-                    edgeId);
-                if (!connected) {
-                    break;
-                }
-
-                if (previous.layer != current.layer) {
-                    ++viaCount;
-                } else {
-                    wireLength += std::abs(current.x - previous.x) +
-                                  std::abs(current.y - previous.y);
+                for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varVia[layer][row][col].name, true}}
+                    }) ;
                 }
             }
         }
-
-        allConnected = allConnected && connected;
-        if (connected) {
-            totalWireLength += wireLength;
-            totalViaCount += viaCount;
-        } else {
-            wireLength = 0;
-            viaCount = 0;
-            failedNets.push_back(this->_nets[netId].name);
-        }
-
-        std::cout << this->_nets[netId].name
-                  << ": connected=" << (connected ? "yes" : "no")
-                  << ", wire_length=" << wireLength
-                  << ", vias=" << viaCount
-                  << ", cost=" << wireLength + viaCount
-                  << '\n';
     }
-
-    std::cout << "Total wire length: " << totalWireLength << '\n';
-    std::cout << "Total vias: " << totalViaCount << '\n';
-    std::cout << "Total cost: " << totalWireLength + totalViaCount << '\n';
-    std::cout << "All nets connected: " << (allConnected ? "yes" : "no") << '\n';
-    if (!failedNets.empty()) {
-        std::cout << "Failed nets:";
-        for (std::size_t index = 0; index < failedNets.size(); ++index) {
-            std::cout << (index == 0U ? " " : ", ") << failedNets[index];
-        }
-        std::cout << '\n';
-    }
-
-    const auto netLabel = [&](int netId) {
-        if (netId >= 0 && static_cast<std::size_t>(netId) < this->_nets.size()) {
-            return this->_nets[static_cast<std::size_t>(netId)].name;
-        }
-        return std::string("null");
-    };
-
-    bool hasEncodingMismatch = false;
-    std::size_t mismatchCount = 0;
-    for (std::size_t layer = 0; layer < this->_pointOccupiedNet.size(); ++layer) {
-        for (std::size_t col = 0; col < this->_xCoors.size(); ++col) {
-            for (std::size_t row = 0; row < this->_yCoors.size(); ++row) {
-                const int edgeMarkedNet = this->_pointOccupiedNet[layer][col][row];
-                const int binEncodedNet =
-                    layer < this->_binEncodedNet.size() &&
-                            col < this->_binEncodedNet[layer].size() &&
-                            row < this->_binEncodedNet[layer][col].size()
-                        ? this->_binEncodedNet[layer][col][row]
-                        : EMPTY_NET;
-
-                if (binEncodedNet <= 0) {
-                    continue;
-                }
-                if (edgeMarkedNet == binEncodedNet) {
-                    continue;
-                }
-
-                if(netLabel(edgeMarkedNet) == "null" ) {
-                    continue;
-                }
-
-                if (!hasEncodingMismatch) {
-                    std::cout << "A/B grid mismatches for non-zero b encodings:\n";
-                }
-                hasEncodingMismatch = true;
-                ++mismatchCount;
-                std::cout << "  " << this->_xCoors[col] << ' '
-                          << this->_yCoors[row] << ' '
-                          << layer
-                          << ": A-grid=" << netLabel(edgeMarkedNet)
-                          << ", b-grid=" << netLabel(binEncodedNet)
-                          << '\n';
-            }
-        }
-    }
-
-    std::cout << "A/B grid non-zero mismatch count: " << mismatchCount << '\n';
-
-    return allConnected && !hasEncodingMismatch;
 }
 
-void Router::printRoutingResult(std::ofstream& outputFile) {
-    std::ofstream gridFile("clause.grid");
-    if (!gridFile.is_open()) {
-        throw std::runtime_error("Failed to open clause grid file");
+void Router::_netBoundingBoxConstraint(vector<Clause>& clauses, int expandRadiusX, int expandRadiusY) {
+    clauses.clear() ;
+
+    if (expandRadiusX < 0 || expandRadiusY < 0) {
+        throw runtime_error("bboxExpandRadiusX and bboxExpandRadiusY cannot be negative") ;
     }
 
-    const auto printGridEdge = [&gridFile](int x1,
-                                           int y1,
-                                           std::size_t z1,
-                                           int x2,
-                                           int y2,
-                                           std::size_t z2,
-                                           const char* state,
-                                           const char* edgeKind) {
-        gridFile << x1 << ' '
-                 << y1 << ' '
-                 << z1 << ' '
-                 << x2 << ' '
-                 << y2 << ' '
-                 << z2 << ' '
-                 << state << ' '
-                 << edgeKind << '\n';
-    };
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const Net& net = _nets[netId] ;
+        const NetVariables& netVariable = _netVariables[netId] ;
+        const Pin sourceIndex = _gridIndexOf(net.source) ;
+        const Pin targetIndex = _gridIndexOf(net.target) ;
+        const int minCol = max(0, min(sourceIndex.x, targetIndex.x) - expandRadiusX) ;
+        const int maxCol = min(_numOfCols - 1, max(sourceIndex.x, targetIndex.x) + expandRadiusX) ;
+        const int minRow = max(0, min(sourceIndex.y, targetIndex.y) - expandRadiusY) ;
+        const int maxRow = min(_numOfRows - 1, max(sourceIndex.y, targetIndex.y) + expandRadiusY) ;
 
-    if (!this->_horEdgeAvailable.empty() &&
-        !this->_verEdgeAvailable.empty() &&
-        !this->_viaEdgeAvailable.empty()) {
-        for (std::size_t layer = 0; layer < this->_edgeOccupiedNet.size(); ++layer) {
-            for (std::size_t row = 0; row < this->_yCoors.size(); ++row) {
-                for (std::size_t col = 0; col < this->_xCoors.size(); ++col) {
-                    if (col + 1U < this->_xCoors.size()) {
-                        printGridEdge(this->_xCoors[col],
-                                      this->_yCoors[row],
-                                      layer,
-                                      this->_xCoors[col + 1U],
-                                      this->_yCoors[row],
-                                      layer,
-                                      this->_horEdgeAvailable[layer][row][col] ? "grid" : "discard",
-                                      this->_horEdgeAvailable[layer][row][col] ? "grid" : "discard");
+        const auto inBoundingBox = [minCol, maxCol, minRow, maxRow](int col, int row) {
+            return minCol <= col && col <= maxCol && minRow <= row && row <= maxRow ;
+        } ;
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col + 1 < _numOfCols; ++col) {
+                    const bool allowed =
+                        inBoundingBox(col, row) &&
+                        inBoundingBox(col + 1, row) ;
+                    if (allowed) continue ;
+
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varHorizontal[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row + 1 < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    const bool allowed =
+                        inBoundingBox(col, row) &&
+                        inBoundingBox(col, row + 1) ;
+                    if (allowed) continue ;
+
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varVertical[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+
+        for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    if (inBoundingBox(col, row)) continue ;
+
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varVia[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+    }
+}
+
+void Router::_sparseGridConstraint(vector<Clause>& clauses, int trackStrideX, int trackStrideY) {
+    clauses.clear() ;
+
+    if (trackStrideX <= 0 || trackStrideY <= 0) {
+        throw runtime_error("routingTrackStrideX and routingTrackStrideY must be positive") ;
+    }
+    if (trackStrideX == 1 && trackStrideY == 1) return ;
+
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const Net& net = _nets[netId] ;
+        const NetVariables& netVariable = _netVariables[netId] ;
+        const Pin sourceIndex = _gridIndexOf(net.source) ;
+        const Pin targetIndex = _gridIndexOf(net.target) ;
+        const int minCol = max(0, min(sourceIndex.x, targetIndex.x)) ;
+        const int maxCol = min(_numOfCols - 1, max(sourceIndex.x, targetIndex.x)) ;
+        const int minRow = max(0, min(sourceIndex.y, targetIndex.y)) ;
+        const int maxRow = min(_numOfRows - 1, max(sourceIndex.y, targetIndex.y)) ;
+
+        const auto keepCol = [=](int col) {
+            return col == sourceIndex.x || col == targetIndex.x ||
+                   (minCol <= col && col <= maxCol && (col - minCol) % trackStrideX == 0) ;
+        } ;
+        const auto keepRow = [=](int row) {
+            return row == sourceIndex.y || row == targetIndex.y ||
+                   (minRow <= row && row <= maxRow && (row - minRow) % trackStrideY == 0) ;
+        } ;
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = minRow; row <= maxRow; ++row) {
+                if (keepRow(row)) continue ;
+                for (int col = minCol; col < maxCol; ++col) {
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varHorizontal[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int col = minCol; col <= maxCol; ++col) {
+                if (keepCol(col)) continue ;
+                for (int row = minRow; row < maxRow; ++row) {
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varVertical[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+
+        for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+            for (int row = minRow; row <= maxRow; ++row) {
+                for (int col = minCol; col <= maxCol; ++col) {
+                    if (keepRow(row) && keepCol(col)) continue ;
+                    clauses.push_back(Clause{
+                        _hardWeight,
+                        {Variable{netVariable.varVia[layer][row][col].name, true}}
+                    }) ;
+                }
+            }
+        }
+    }
+}
+
+void Router::_detourConstraint(vector<Clause>& clauses) {
+    clauses.clear() ;
+
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const NetVariables& netVariable = _netVariables[netId] ;
+
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row + 1 < _numOfRows; ++row) {
+                for (int lhsCol = 0; lhsCol < _numOfCols; ++lhsCol) {
+                    for (int rhsCol = lhsCol + 1; rhsCol < _numOfCols; ++rhsCol) {
+                        clauses.push_back(Clause{
+                            _hardWeight,
+                            {
+                                Variable{netVariable.varVertical[layer][row][lhsCol].name, true},
+                                Variable{netVariable.varVertical[layer][row][rhsCol].name, true}
+                            }
+                        }) ;
                     }
-                    if (row + 1U < this->_yCoors.size()) {
-                        printGridEdge(this->_xCoors[col],
-                                      this->_yCoors[row],
-                                      layer,
-                                      this->_xCoors[col],
-                                      this->_yCoors[row + 1U],
-                                      layer,
-                                      this->_verEdgeAvailable[layer][row][col] ? "grid" : "discard",
-                                      this->_verEdgeAvailable[layer][row][col] ? "grid" : "discard");
-                    }
-                    if (layer + 1U < this->_edgeOccupiedNet.size()) {
-                        printGridEdge(this->_xCoors[col],
-                                      this->_yCoors[row],
-                                      layer,
-                                      this->_xCoors[col],
-                                      this->_yCoors[row],
-                                      layer + 1U,
-                                      this->_viaEdgeAvailable[layer][row][col] ? "grid" : "discard",
-                                      this->_viaEdgeAvailable[layer][row][col] ? "grid" : "discard");
+                }
+            }
+
+            for (int col = 0; col + 1 < _numOfCols; ++col) {
+                for (int lhsRow = 0; lhsRow < _numOfRows; ++lhsRow) {
+                    for (int rhsRow = lhsRow + 1; rhsRow < _numOfRows; ++rhsRow) {
+                        clauses.push_back(Clause{
+                            _hardWeight,
+                            {
+                                Variable{netVariable.varHorizontal[layer][lhsRow][col].name, true},
+                                Variable{netVariable.varHorizontal[layer][rhsRow][col].name, true}
+                            }
+                        }) ;
                     }
                 }
             }
         }
     }
+}
 
-    for (std::size_t layer = 0; layer < this->_edgeOccupiedNet.size(); ++layer) {
-        for (std::size_t row = 0; row < this->_yCoors.size(); ++row) {
-            for (std::size_t col = 0; col < this->_xCoors.size(); ++col) {
-                const EdgeOccupancy& edge = this->_edgeOccupiedNet[layer][col][row];
+void Router::_viaCountConstraint(vector<Clause>& clauses) {
+    clauses.clear() ;
 
-                if (edge.xEdgeNet >= 0 &&
-                    static_cast<std::size_t>(edge.xEdgeNet) < this->_nets.size() &&
-                    col + 1U < this->_xCoors.size()) {
-                    gridFile << this->_xCoors[col] << ' '
-                             << this->_yCoors[row] << ' '
-                             << layer << ' '
-                             << this->_xCoors[col + 1U] << ' '
-                             << this->_yCoors[row] << ' '
-                             << layer << ' '
-                             << this->_nets[static_cast<std::size_t>(edge.xEdgeNet)].name
-                             << " A_h\n";
+    for (int netId = 0; netId < _numOfNets; ++netId) {
+        const NetVariables& netVariable = _netVariables[netId] ;
+
+        for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+            vector<Variable> viaVariables ;
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    viaVariables.push_back(netVariable.varVia[layer][row][col]) ;
                 }
+            }
 
-                if (edge.yEdgeNet >= 0 &&
-                    static_cast<std::size_t>(edge.yEdgeNet) < this->_nets.size() &&
-                    row + 1U < this->_yCoors.size()) {
-                    gridFile << this->_xCoors[col] << ' '
-                             << this->_yCoors[row] << ' '
-                             << layer << ' '
-                             << this->_xCoors[col] << ' '
-                             << this->_yCoors[row + 1U] << ' '
-                             << layer << ' '
-                             << this->_nets[static_cast<std::size_t>(edge.yEdgeNet)].name
-                             << " A_v\n";
+            const size_t viaCount = viaVariables.size() ;
+            if (viaCount <= 2) continue ;
+
+            vector<vector<Variable>> counter(viaCount - 1, vector<Variable>(2)) ;
+            for (size_t index = 0; index + 1 < viaCount; ++index) {
+                for (int count = 0; count < 2; ++count) {
+                    counter[index][count] = Variable{
+                        "via_count_" + to_string(netId) + "_" +
+                        to_string(layer) + "_" + to_string(index) + "_" +
+                        to_string(count + 1)
+                    } ;
                 }
+            }
 
-                if (edge.viaEdgeNet >= 0 &&
-                    static_cast<std::size_t>(edge.viaEdgeNet) < this->_nets.size() &&
-                    layer + 1U < this->_edgeOccupiedNet.size()) {
-                    gridFile << this->_xCoors[col] << ' '
-                             << this->_yCoors[row] << ' '
-                             << layer << ' '
-                             << this->_xCoors[col] << ' '
-                             << this->_yCoors[row] << ' '
-                             << layer + 1U << ' '
-                             << this->_nets[static_cast<std::size_t>(edge.viaEdgeNet)].name
-                             << " A_via\n";
+            for (size_t index = 0; index + 1 < viaCount; ++index) {
+                clauses.push_back(Clause{
+                    _hardWeight,
+                    {
+                        Variable{viaVariables[index].name, true},
+                        counter[index][0]
+                    }
+                }) ;
+            }
+
+            clauses.push_back(Clause{
+                _hardWeight,
+                {Variable{counter[0][1].name, true}}
+            }) ;
+
+            for (size_t index = 1; index + 1 < viaCount; ++index) {
+                clauses.push_back(Clause{
+                    _hardWeight,
+                    {
+                        Variable{counter[index - 1][0].name, true},
+                        counter[index][0]
+                    }
+                }) ;
+                clauses.push_back(Clause{
+                    _hardWeight,
+                    {
+                        Variable{counter[index - 1][1].name, true},
+                        counter[index][1]
+                    }
+                }) ;
+                clauses.push_back(Clause{
+                    _hardWeight,
+                    {
+                        Variable{viaVariables[index].name, true},
+                        Variable{counter[index - 1][0].name, true},
+                        counter[index][1]
+                    }
+                }) ;
+            }
+
+            for (size_t index = 1; index < viaCount; ++index) {
+                clauses.push_back(Clause{
+                    _hardWeight,
+                    {
+                        Variable{viaVariables[index].name, true},
+                        Variable{counter[index - 1][1].name, true}
+                    }
+                }) ;
+            }
+        }
+    }
+}
+
+void Router::generateGraph() {
+    cout << "-------------------- " << _callStatus << " th iteration --------------------\n" ;
+
+    ++ _callStatus ; // start from 0
+    static const vector<int> trackRatios = {2, 3, 4, 100} ;
+    const int pinOnlyStatus = 1 ; 
+    int trackRatio = 1000 ; 
+
+    for(int i = 0; i<_nets.size(); ++i) _nets[i].clear() ; 
+    _netVariables = vector<NetVariables>(_nets.size()) ; for(int i=0; i<_nets.size(); ++i) _netVariables[i].nid = i ; 
+    
+    // // via + unique
+    // _config.interpolateStrategy = "PinOnly" ; 
+    // _createCoordinates() ;
+    // _config.viaCountConstraint = _config.detourConstraint = true ;
+    // _config.algorithmType = 1 ; 
+    // _config.bboxExpandRadiusX = _config.bboxExpandRadiusY = 1 ;
+    // _config.routingTrackStrideX = _config.routingTrackStrideY = 1 ;
+    if(_callStatus==1){
+        _config.interpolateStrategy = "Middle" ; 
+        _createCoordinates() ;
+        _config.viaCountConstraint = _config.detourConstraint = true ;
+        _config.algorithmType = 1 ; 
+        _config.bboxExpandRadiusX = _config.bboxExpandRadiusY = 0 ;
+        _config.routingTrackStrideX = _config.routingTrackStrideY = 2 ;
+    }else if(_callStatus==2){ 
+        _config.interpolateStrategy = "PinOnly" ; 
+        _createCoordinates() ;
+        _config.viaCountConstraint = _config.detourConstraint = true ;
+        _config.algorithmType = 1 ; 
+        _config.bboxExpandRadiusX = _config.bboxExpandRadiusY = 1 ;
+        _config.routingTrackStrideX = _config.routingTrackStrideY = 1 ;
+    }else if(max(_config.bboxExpandRadiusX, _config.bboxExpandRadiusY) <= 2){
+        _config.interpolateStrategy = "Middle" ; _createCoordinates() ;
+        int size = int(min(_xCoordinates.size(), _yCoordinates.size())) ;
+        const int offset = _callStatus - 3 ;
+        const int expandRadius = offset / size ;
+        _config.bboxExpandRadiusX = expandRadius ;
+        _config.bboxExpandRadiusY = expandRadius ;
+        _config.routingTrackStrideX = int(_xCoordinates.size()) - offset % size ;
+        _config.routingTrackStrideY = int(_yCoordinates.size()) - offset % size ;
+        _config.viaCountConstraint = _config.detourConstraint = true ;
+    }else{
+        _config.interpolateStrategy = "Middle" ; _createCoordinates() ;
+        int size = int(min(_xCoordinates.size(), _yCoordinates.size())) ;
+        const int offset = _callStatus - 3 ;
+        const int expandRadius = offset / size ;
+        _config.bboxExpandRadiusX = expandRadius ;
+        _config.bboxExpandRadiusY = expandRadius ;
+        _config.routingTrackStrideX = int(_xCoordinates.size()) - offset % size ;
+        _config.routingTrackStrideY = int(_yCoordinates.size()) - offset % size ;
+        _config.viaCountConstraint = _config.detourConstraint = false ;
+    }
+    
+    _numOfCols = _xCoordinates.size() ; _numOfRows = _yCoordinates.size() ; 
+    _hardWeight =  _getHardWeight() ; //
+
+    cout << "Status: " << _callStatus << "\n" ;
+    cout << "Configuration:\n" << _config ; 
+    cout << "X coordinates:\n" ; for (int x : _xCoordinates) cout << x << " " ; cout << "\n" ;
+    cout << "Y coordinates:\n" ; for (int y : _yCoordinates) cout << y << " " ; cout << "\n";
+    cout << "Dimension : (" << _xCoordinates.size() << " x " << _yCoordinates.size() << " x " << _numOfLayers << ")\n" ;
+
+    _grids = vector<vector<vector<int>>>(_numOfLayers, vector<vector<int>>(_numOfRows, vector<int>(_numOfCols, -1))) ;
+    _binVariable = vector<vector<vector<vector<Variable>>>>(
+        _numOfLayers,
+        vector<vector<vector<Variable>>>(
+            _numOfRows,
+            vector<vector<Variable>>(
+                _numOfCols,
+                vector<Variable>(_codeLength)
+            )
+        )
+    ) ;
+
+    auto makeVariable = [](const string& prefix, int nid, int x, int y, int z) {
+        return Variable{prefix + to_string(x) + "_" + to_string(y) + "_" + to_string(z) + "_" + to_string(nid)} ;
+    } ;
+
+    auto makeGridBitVariable = [](int x, int y, int z, int bit) {
+        return Variable{"b_" + to_string(x) + "_" + to_string(y) + "_" + to_string(z) + "_" + to_string(bit)} ;
+    } ;
+
+    for (int layer = 0; layer < _numOfLayers; ++layer) {
+        for (int row = 0; row < _numOfRows; ++row) {
+            for (int col = 0; col < _numOfCols; ++col) {
+                for (int bit = 0; bit < _codeLength; ++bit) {
+                    _binVariable[layer][row][col][bit] = makeGridBitVariable(col, row, layer, bit) ;
                 }
             }
         }
     }
-    for (std::size_t netId = 0; netId < this->_nets.size(); ++netId) {
-        const Net& net = this->_nets[netId];
-        gridFile << net.source.x << ' '
-                 << net.source.y << ' '
-                 << net.source.layer << ' '
-                 << net.name << " pin\n";
-        gridFile << net.target.x << ' '
-                 << net.target.y << ' '
-                 << net.target.layer << ' '
-                 << net.name << " pin\n";
-    }
-    gridFile.close();
+    for(int i=0; i<_netVariables.size(); ++i){
+        int nid = _netVariables[i].nid ; 
+        auto& varHorizontal = _netVariables[i].varHorizontal ;
+        auto& varVertical = _netVariables[i].varVertical ;
+        auto& varVia = _netVariables[i].varVia ;
+        auto& binStr = _netVariables[i].binStr ;
 
-    outputFile << "x_coors " << this->_xCoors.size() << '\n';
-    for (std::size_t index = 0; index < this->_xCoors.size(); ++index) {
-        if (index != 0U) {
-            outputFile << ' ';
-        }
-        outputFile << this->_xCoors[index];
-    }
-    outputFile << "\n";
-
-    outputFile << "y_coors " << this->_yCoors.size() << '\n';
-    for (std::size_t index = 0; index < this->_yCoors.size(); ++index) {
-        if (index != 0U) {
-            outputFile << ' ';
-        }
-        outputFile << this->_yCoors[index];
-    }
-    outputFile << '\n';
-
-    for (std::size_t netId = 0; netId < this->_nets.size(); ++netId) {
-        std::vector<Pin> path;
-        if (netId < this->_routingPaths.size() && !this->_routingPaths[netId].empty()) {
-            path = this->_routingPaths[netId];
-        } else {
-            path = this->build_preview_path(this->_nets[netId]);
-        }
-        outputFile << '\n' << this->_nets[netId].name << ' ' << path.size() << '\n';
-        for (std::size_t pointIndex = 0; pointIndex < path.size(); ++pointIndex) {
-            const std::map<int, std::size_t>::const_iterator xIter =
-                this->_xIndexByCoor.find(path[pointIndex].x);
-            const std::map<int, std::size_t>::const_iterator yIter =
-                this->_yIndexByCoor.find(path[pointIndex].y);
-            if (xIter == this->_xIndexByCoor.end() || yIter == this->_yIndexByCoor.end()) {
-                throw std::runtime_error("Routing path point is not on x/y axis");
+        varHorizontal = vector<vector<vector<Variable>>>(_numOfLayers, vector<vector<Variable>>(_numOfRows, vector<Variable>(max(0, _numOfCols - 1)))) ;
+        varVertical = vector<vector<vector<Variable>>>(_numOfLayers, vector<vector<Variable>>(max(0, _numOfRows - 1), vector<Variable>(_numOfCols))) ;
+        varVia = vector<vector<vector<Variable>>>(max(0, _numOfLayers - 1), vector<vector<Variable>>(_numOfRows, vector<Variable>(_numOfCols))) ;
+        binStr = vector<bool>(_codeLength, false) ; 
+        
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col + 1 < _numOfCols; ++col) {
+                    varHorizontal[layer][row][col] = makeVariable("A_h_", nid, col, row, layer) ;
+                }
             }
-            outputFile << xIter->second << ' '
-                       << yIter->second << ' '
-                       << path[pointIndex].layer << '\n';
+        }
+        
+        for (int layer = 0; layer < _numOfLayers; ++layer) {
+            for (int row = 0; row + 1 < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    varVertical[layer][row][col] = makeVariable("A_v_", nid, col, row, layer) ;
+                }
+            }
+        }
+        
+        for (int layer = 0; layer + 1 < _numOfLayers; ++layer) {
+            for (int row = 0; row < _numOfRows; ++row) {
+                for (int col = 0; col < _numOfCols; ++col) {
+                    varVia[layer][row][col] = makeVariable("A_via_", nid, col, row, layer) ;
+                }
+            }
+        }
+
+        for (int bit = 0; bit < _codeLength; ++bit) {
+            binStr[bit] = ((nid >> bit) & 1) ;
         }
     }
+}
+
+
+void Router::generateClauses(std::ofstream& outputFile){
+    vector<Clause> softClauses, hardClauses, allClauses, reducedClauses ; 
+
+    _createSoftClauses(softClauses) ;
+    _createHardClauses(hardClauses) ;
+
+    allClauses = softClauses ; allClauses.insert(allClauses.end(), hardClauses.begin(), hardClauses.end()) ;
+    _reduceRedundantClauses(allClauses, reducedClauses) ;
+    _createVariableIDs(reducedClauses) ;
+
+    const int varCount = static_cast<int>(_var2ID.size()) ;
+    outputFile << "p wcnf " << varCount << ' ' << reducedClauses.size() << ' ' << _hardWeight << '\n';
+    auto writeClause = [this, &outputFile](const Clause& clause) {
+        outputFile << clause.cost ;
+        for (const Variable& var : clause.summationTerms) {
+            int literal = _var2ID.at(Variable{var.name, false}) ;
+            if (var.negate) literal = -literal ;
+            outputFile << " " << literal ;
+        }
+        outputFile << " 0\n" ;
+    } ;
+
+    for (const Clause& clause : reducedClauses) writeClause(clause) ;
+    
+}
+
+string Router::getSysCommand(int i){
+    if (_config.totalRuntimeLimitSeconds <= 0) {
+        throw runtime_error("totalRuntimeLimitSeconds must be positive") ;
+    }
+
+    const auto elapsed = chrono::duration_cast<chrono::milliseconds>(
+        chrono::steady_clock::now() - _startTime
+    ) ;
+    const long long totalMilliseconds =
+        static_cast<long long>(_config.totalRuntimeLimitSeconds) * 1000 ;
+    const long long remainingMilliseconds =
+        max(1LL, totalMilliseconds - elapsed.count()) ;
+
+    ostringstream timeoutDuration ;
+    timeoutDuration << fixed << setprecision(3)
+                    << remainingMilliseconds / 1000.0 << "s" ;
+
+    // "LD_LIBRARY_PATH=/tmp/mcell-gmp-compat stdbuf -oL -eL timeout --foreground " +
+    const string command = "./open-wbo -algorithm=" + to_string(_config.algorithmType) + " -cpu-lim=" + timeoutDuration.str() + " clause.sat > sat_result.txt 2>&1" ;
+
+    // const string executable = "LD_LIBRARY_PATH=/tmp/mcell-gmp-compat stdbuf -oL -eL timeout --foreground 550s ./open-wbo -algorithm=4 clause.sat" ;
+    // const string outputPath = "sat_result.txt" ;
+    // string command = executable + " 2>&1 | tee " + outputPath ;
+    cout << "Command: " << command << "\n" ;
+    return command ; 
+}
+
+bool Router::readSolverResult(ifstream& inputFile, int iteration){
+    string token ;
+    string status ;
+    string line ;
+    vector<Variable> activeVariables ;
+
+    while (inputFile >> token) {
+        if (token == "c" || token == "o") {
+            getline(inputFile, line) ; continue ;
+        }
+
+        if (token == "s") {
+            getline(inputFile, status) ; continue ;
+        }
+
+        if (token != "v") {
+            getline(inputFile, line) ; continue ;
+        }
+
+        int literal = 0 ;
+        while (inputFile >> literal) {
+            if (literal == 0) break ;
+            const int variableID = abs(literal) ;
+            auto it = _ID2Var.find(variableID) ;
+            if (it == _ID2Var.end()) throw runtime_error("Unknown solver variable id: " + to_string(variableID)) ;
+            Variable newVar = it->second ; newVar.negate = (literal < 0) ; 
+            activeVariables.push_back(newVar) ;
+        }
+    }
+
+    if (status.find("UNSATISFIABLE") != string::npos){
+        return false ;
+    }else if(status.find("OPTIMUM FOUND") == string::npos && status.find("SATISFIABLE") == string::npos){
+        // throw runtime_error("Unexpected solver status:" + status) ;
+        throw runtime_error("Time out but SATISFIABLE not found.") ;
+    }
+
+    for (const auto& [name, value] : _fixedVariableValues) {
+        activeVariables.push_back(Variable{name, !value}) ;
+    }
+
+    // cout << "Iteration " << iteration << " active variables:\n" ;
+    // for (const Variable& var : activeVariables) cout << var << "\n" ;
+
+    for (Net& net : _nets) net.clear() ;
+    _activeEdges = vector<vector<pair<Pin, Pin>>>(_numOfNets) ;
+
+    for (const Variable& var : activeVariables) {
+        if (var.negate) continue ;
+
+        string edgeType ;
+        int col = 0, row = 0, layer = 0, netId = 0 ;
+        if (!_decodeEdgeVariable(var, edgeType, col, row, layer, netId)) continue ;
+
+        Pin start{col, row, layer}, end{col, row, layer} ;
+        _markGridPoint(col, row, layer, netId) ;
+        if (edgeType == "A_h") {
+            end = Pin{col + 1, row, layer} ;
+            _markGridPoint(end.x, end.y, end.z, netId) ;
+        } else if (edgeType == "A_v") {
+            end = Pin{col, row + 1, layer} ;
+            _markGridPoint(end.x, end.y, end.z, netId) ;
+        } else if (edgeType == "A_via") {
+            end = Pin{col, row, layer + 1} ;
+            _markGridPoint(end.x, end.y, end.z, netId) ;
+        }
+        _activeEdges[netId].push_back({start, end}) ;
+    }
+
+    for (Net& net : _nets) _buildNetPathByBFS(net.id, net) ;
+
+    return true ;
+}
+
+void Router::printRoutingResult(ofstream& outputFile){
+    outputFile << "x_coors " << _xCoordinates.size() << "\n" ;
+    for (size_t index = 0; index < _xCoordinates.size(); ++index) {
+        if (index) outputFile << " " ;
+        outputFile << _xCoordinates[index] ;
+    }
+    outputFile << "\n" ;
+
+    outputFile << "y_coors " << _yCoordinates.size() << "\n" ;
+    for (size_t index = 0; index < _yCoordinates.size(); ++index) {
+        if (index) outputFile << " " ;
+        outputFile << _yCoordinates[index] ;
+    }
+    outputFile << "\n\n" ;
+
+    
+
+    for (const Net& net : _nets) {
+        outputFile << net.name << " " << net.size() << "\n" ;
+        for (const Pin& pin : net) {
+            const Pin gridIndex = _gridIndexOf(pin) ;
+            outputFile << gridIndex.x << " " << gridIndex.y << " " << gridIndex.z << "\n" ;
+        }
+        outputFile << "\n" ;
+    }
+
+    _writeEdgeFile("clause.edge") ;
+    _writeVariableIDFile("clause.var") ;
+    cout << "total_cost " << _calculateRoutingCost() << "\n\n" ;
 }
